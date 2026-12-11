@@ -2395,7 +2395,7 @@ USAGE = """OpenVPN 管理面板
   openvpn-panel.py --totp-reset       清除二次验证（手机丢失时救急）
   openvpn-panel.py --status           查看当前配置概览
   openvpn-panel.py --audit [N]        查看最近 N 条审计（默认 50）
-  openvpn-panel.py --token <客户端>   生成一次性下载链接（复制到本地 curl 即可下载）
+  openvpn-panel.py --token <客户端> [分钟]  生成一次性下载链接（默认 5 分钟，可指定更长）
   openvpn-panel.py --bundle [路径]    打包全部客户端配置（默认 /root/*.tar.gz）
   openvpn-panel.py --lab <域名...>    实验台：看这些域名会走 VPN 还是直连
   openvpn-panel.py -h                 显示本帮助
@@ -2507,12 +2507,28 @@ def cli_lab(argv):
     return 0
 
 
-def cli_token(name):
-    """生成一次性下载链接，输出可直接在本地执行的 curl 命令"""
+def cli_token(name, ttl_min=None):
+    """生成一次性下载链接，输出可直接在本地执行的 curl 命令
+
+    ttl_min 为 None 时用默认 5 分钟；手工在命令行发链接给同事时，
+    5 分钟往往不够（复制、发微信、对方再点开就超时了），
+    所以允许 --token <名> <分钟> 临时放宽。
+    """
     cfg = load_config()
     if not CLIENT_NAME_RE.match(name):
         print("❌ 名称不合法", file=sys.stderr)
         return 1
+    if ttl_min is None:
+        ttl = TOKEN_TTL
+    else:
+        try:
+            ttl = int(ttl_min) * 60
+        except (TypeError, ValueError):
+            print("❌ 有效期必须是分钟数，例如: --token phone 30", file=sys.stderr)
+            return 2
+        if ttl < 60 or ttl > 24 * 3600:
+            print("❌ 有效期范围 1-1440 分钟", file=sys.stderr)
+            return 2
     fp = os.path.join(cfg["clients_dir"], name + ".ovpn")
     if not os.path.isfile(fp):
         names = ", ".join(c["name"] for c in list_clients(cfg)) or "（无）"
@@ -2520,7 +2536,7 @@ def cli_token(name):
         return 1
 
     try:
-        token = issue_token(name)
+        token = issue_token(name, ttl)
     except OSError as e:
         print("❌ 无法写入令牌文件 %s: %s" % (TOKEN_FILE, e), file=sys.stderr)
         print("   面板进程需要对 %s 所在目录有写权限；"
@@ -2530,12 +2546,15 @@ def cli_token(name):
     url = "%s/d/%s" % (guess_base_url(cfg), token)
     size_kb = max(1, os.path.getsize(fp) // 1024)
 
-    print("✅ 已生成一次性下载链接（%d 分钟内有效，下载一次即失效）" % (TOKEN_TTL // 60))
+    mins = ttl // 60
+    span = "%d 分钟" % mins if mins < 60 else "%d 小时" % (mins // 60)
+    print("✅ 已生成一次性下载链接（%s内有效，下载一次即失效）" % span)
     print()
     print("  " + url)
     print()
     print("在本地终端执行，即可下载到当前目录：")
-    print('  curl -OJ "%s"' % url)
+    # 用 -o 指定文件名：-OJ 依赖响应头里的文件名，某些 curl 版本会因写文件失败
+    print('  curl -o %s.ovpn "%s"' % (name, url))
     print()
     print("文件大小约 %d KB；也可以直接用浏览器打开上面的链接。" % size_kb)
     if "服务器IP" in url:
@@ -2585,9 +2604,10 @@ def main():
         sys.exit(cli_audit(n))
     if args and args[0] == "--token":
         if len(args) < 2:
-            print("用法: openvpn-panel.py --token <客户端名>", file=sys.stderr)
+            print("用法: openvpn-panel.py --token <客户端名> [有效分钟数]",
+                  file=sys.stderr)
             sys.exit(2)
-        sys.exit(cli_token(args[1]))
+        sys.exit(cli_token(args[1], args[2] if len(args) > 2 else None))
     if args and args[0] == "--bundle":
         sys.exit(cli_bundle(args[1] if len(args) > 1 else ""))
     if args and args[0] == "--lab":

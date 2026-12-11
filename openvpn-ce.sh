@@ -796,7 +796,7 @@ build_client() {
 # OpenVPN 客户端配置 - ${name}
 # 生成时间: $(date '+%Y-%m-%d %H:%M:%S')
 # 证书到期: ${not_after:-未知}
-# 分流路由由服务端下发，这里只放证书，配置文件约 7KB
+# 分流路由由服务端下发，这里只放证书，配置文件约 3KB
 client
 dev tun
 proto ${VPN_PROTO}
