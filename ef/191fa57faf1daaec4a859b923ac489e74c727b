@@ -1,0 +1,16 @@
+README.md
+  h_9568cc188b5fde 278-279,294-296
+openvpn-panel.py
+  h_9568cc188b5fde 11,35,526-547,551-552,554-555,562-570,573,575-577,581-586,588-609,613-615,617-634,671-905,1056-1057,1437-1578,1736-1750,1931,1946-1954,2030-2043,2136,2207-2240,2324-2325
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "ef191fa57faf1daaec4a859b923ac489e74c727b",
+  "prompts": {},
+  "humans": {
+    "h_9568cc188b5fde": {
+      "author": "chenlinhui7 <chenlinhui7@jd.com>"
+    }
+  }
+}
