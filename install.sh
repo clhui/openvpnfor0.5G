@@ -374,6 +374,47 @@ verify_deployment() {
   [[ "$ok" == true ]]
 }
 
+# 从 init.log 中只提取关键凭据行，避免把整份初始化日志刷到终端
+extract_credentials() {
+  local log="${AS_HOME}/init.log"
+  [[ -s "$log" ]] || return 1
+
+  local admin_line client_line pass user pair
+  admin_line=$(grep -m1 -E 'Admin[[:space:]]+UI:' "$log" 2>/dev/null | sed 's/^[[:space:]]*//' || true)
+  client_line=$(grep -m1 -E 'Client[[:space:]]+UI:' "$log" 2>/dev/null | sed 's/^[[:space:]]*//' || true)
+  pass=$(sed -n 's/.*Auto-generated pass = "\([^"]*\)".*/\1/p' "$log" 2>/dev/null | tail -n1 || true)
+
+  if [[ -z "$pass" ]]; then
+    # 兜底：匹配 'use the "openvpn" account with "xxx" password'
+    pair=$(sed -n 's/.*use the "\([^"]*\)" account with "\([^"]*\)" password.*/\1|\2/p' "$log" 2>/dev/null | tail -n1 || true)
+    if [[ -n "$pair" ]]; then
+      user="${pair%%|*}"
+      pass="${pair##*|}"
+    fi
+  fi
+
+  [[ -n "${admin_line}${client_line}${pass}" ]] || return 1
+
+  echo "----------------------------------------------------------------------"
+  [[ -n "$admin_line"  ]] && echo "  ${admin_line}"
+  [[ -n "$client_line" ]] && echo "  ${client_line}"
+  if [[ -n "$pass" ]]; then
+    echo "  用户名    : ${user:-openvpn}"
+    echo "  初始密码  : ${pass}"
+    echo "  ⚠️  请登录后立即修改密码"
+  else
+    echo "  日志中未找到密码，请执行以下命令重置:"
+    echo "    sudo ${AS_HOME}/scripts/sacli --user openvpn --new_pass '<新密码>' SetLocalPassword"
+  fi
+  echo ""
+  echo "  ── 后续操作 ──"
+  echo "  再次查看凭据: sudo cat ${log}"
+  echo "  重置密码    : sudo ${AS_HOME}/scripts/sacli --user openvpn --new_pass '<新密码>' SetLocalPassword"
+  echo "  服务状态    : sudo systemctl status openvpnas"
+  echo "  完整部署日志: sudo less ${LOG_FILE}"
+  return 0
+}
+
 show_result() {
   echo ""
   echo "----------------------------------------------------------------------"
@@ -381,17 +422,31 @@ show_result() {
   echo "----------------------------------------------------------------------"
 
   if [[ "$IS_FRESH_INSTALL" == true ]]; then
-    if [[ -f "${AS_HOME}/init.log" ]]; then
-      echo "首次安装，初始登录凭据如下（请登录后立即修改密码）:"
-      echo "----------------------------------------------------------------------"
-      cat "${AS_HOME}/init.log"
+    if [[ -s "${AS_HOME}/init.log" ]]; then
+      echo "首次安装完成，关键凭据如下:"
+      if ! extract_credentials; then
+        echo "未能从日志中解析出凭据，原始日志末尾 20 行:"
+        tail -n 20 "${AS_HOME}/init.log"
+      fi
     else
-      echo "未找到 init.log，请执行以下命令获取初始凭据:"
-      echo "  cat ${AS_HOME}/init.log"
+      echo "⚠️  未找到 ${AS_HOME}/init.log。"
+      echo "   官方安装脚本可能在后台异步初始化，请稍后执行:"
+      echo "     sudo cat ${AS_HOME}/init.log"
+      echo "   若始终不存在，可重置管理员密码（账号固定为 openvpn）:"
+      echo "     sudo ${AS_HOME}/scripts/sacli --user openvpn --new_pass '<新密码>' SetLocalPassword"
     fi
   else
     echo "本次为版本切换，原有配置与账号已保留，请继续使用原密码登录。"
-    echo "如需查看凭据，可执行: cat ${AS_HOME}/init.log"
+    if [[ -s "${AS_HOME}/init.log" ]]; then
+      echo "首次安装时的凭据存档: sudo cat ${AS_HOME}/init.log"
+    else
+      echo "提示: init.log 仅在首次初始化时生成一次，版本切换不会重新生成，"
+      echo "      因此该文件不存在或为空属于正常现象。"
+      echo "      如已忘记密码，可执行以下命令重置（账号固定为 openvpn）:"
+      echo "        sudo ${AS_HOME}/scripts/sacli --user openvpn --new_pass '<新密码>' SetLocalPassword"
+      echo "      或直接修改系统账号密码，Web 登录同样生效:"
+      echo "        sudo passwd openvpn"
+    fi
   fi
 
   echo "----------------------------------------------------------------------"
@@ -428,6 +483,9 @@ main() {
   # 解锁后立刻挂上兜底，任何异常退出都会重新锁定
   trap 'lock_as_version' EXIT
   install_as
+  # 成功路径显式锁定，保证输出顺序为「安装 -> 锁定 -> 结果」；随后撤销兜底避免重复执行
+  lock_as_version
+  trap - EXIT
 
   # 5. 校验
   echo "步骤 5/5: 校验部署结果..."
