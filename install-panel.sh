@@ -33,6 +33,9 @@ DNSMASQ_BASE="/etc/dnsmasq.d/00-openvpn-panel-base.conf"
 DNSMASQ_CONF="/etc/dnsmasq.d/openvpn-whitelist.conf"
 CE_BIN="/usr/local/sbin/openvpn-ce.sh"
 OVPN_SERVER_CONF="/etc/openvpn/server/server.conf"
+# 社区版的状态文件：openvpn-ce.sh 的 load_state 会 source 它，
+# apply-routes 重建 server.conf 时就是从这里取 DNS / 分流精度
+CE_INSTALL_CONF="/etc/openvpn/ce-install.conf"
 
 PANEL_PORT=8080
 PANEL_BIND="0.0.0.0"
@@ -326,6 +329,10 @@ patch_openvpn_dns() {
     return 0
   }
 
+  # 先同步状态文件：apply-routes 会用 VPN_DNS1/2 重建 server.conf，
+  # 只改 server.conf 的话，下次在面板里改分流精度就被覆盖回默认 1.1.1.1 / 8.8.8.8
+  persist_ce_dns
+
   if grep -qE "^push \"dhcp-option DNS ${VPN_GATEWAY//./\\.}\"" "$OVPN_SERVER_CONF"; then
     log "客户端 DNS 已指向 ${VPN_GATEWAY}，无需修改"
     return 0
@@ -341,13 +348,37 @@ patch_openvpn_dns() {
   } >> "$OVPN_SERVER_CONF"
 
   log "已把客户端 DNS 改为 ${VPN_GATEWAY}"
-  if systemctl is-active --quiet openvpn@server 2>/dev/null; then
-    if systemctl restart openvpn@server 2>/dev/null; then
-      log "openvpn@server 已重启，新连接生效"
+  restart_vpn_for_dns
+}
+
+# 把面板的 DNS 写进社区版状态文件（openvpn-ce.sh 的 load_state 会读它）。
+# 不写的话，面板改一次分流精度 -> apply-routes 重建配置 -> DNS 又回到 1.1.1.1。
+persist_ce_dns() {
+  [[ -f "$CE_INSTALL_CONF" ]] || return 0
+  local k
+  for k in VPN_DNS1 VPN_DNS2; do
+    if grep -qE "^${k}=" "$CE_INSTALL_CONF" 2>/dev/null; then
+      sed -i "s|^${k}=.*|${k}=${VPN_GATEWAY}|" "$CE_INSTALL_CONF"
     else
-      warn "openvpn@server 重启失败，请手工检查: journalctl -u openvpn@server -n 30"
+      printf '%s=%s\n' "$k" "$VPN_GATEWAY" >> "$CE_INSTALL_CONF"
     fi
-  fi
+  done
+}
+
+# 社区版用的是 openvpn-server@server，老式 Debian 装机是 openvpn@server。
+# 原实现只重启 openvpn@server，社区版环境下等于没重启，新 DNS 要等下次重启才生效。
+restart_vpn_for_dns() {
+  local unit
+  for unit in openvpn-server@server openvpn@server; do
+    if systemctl is-active --quiet "$unit" 2>/dev/null; then
+      if systemctl restart "$unit" 2>/dev/null; then
+        log "$unit 已重启，新连接生效"
+      else
+        warn "$unit 重启失败，请手工检查: journalctl -u $unit -n 30"
+      fi
+      return 0
+    fi
+  done
 }
 
 # ---------------------------------------------------------------------------
