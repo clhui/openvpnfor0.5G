@@ -9,6 +9,21 @@
 
 ## 2026-12-12
 
+### 面板 DNS 不再被 apply-routes 覆盖
+
+- `修复` 面板里改「分流精度」后，客户端 DNS 会被重置回 `1.1.1.1` / `8.8.8.8`。
+  原因是面板调 `openvpn-ce.sh apply-routes` 重建 `server.conf`，而 `write_server_conf`
+  用的是 `VPN_DNS1/2` 的默认值，把 `install-panel.sh` 打的 `push "dhcp-option DNS 10.8.0.1"`
+  覆盖掉了。结果是 DNS 策略、白名单、实验台全部静默失效——服务照跑，只是规则不生效。
+  现在 `patch_openvpn_dns` 会把 `VPN_DNS1/2` 一并写进 `/etc/openvpn/ce-install.conf`，
+  `load_state` 之后重建配置就还是面板的 DNS。
+- `修复` `save_state` 丢掉 `VPN_DNS1/2`。不落盘的话，重装一次同样退回默认 DNS。
+- `修复` `install-panel.sh` 打完 DNS 补丁只重启 `openvpn@server`，而社区版用的是
+  `openvpn-server@server`，等于没重启，新 DNS 要等下次重启才生效。现在按实际在跑的服务重启。
+- `变更` `write_server_conf` 在 `VPN_DNS1 == VPN_DNS2` 时只下发一条 DNS。
+  面板场景下两者都是 `10.8.0.1`，原来会推两遍同一条；而多出来的第二个 DNS
+  正是绕过白名单的常见口子。
+
 ### 仓库整理
 
 - `新增` `.gitignore`：忽略 `__pycache__/`、`*.py[cod]`、`.DS_Store`、`*.swp`、`*~`、
