@@ -22,6 +22,9 @@
   吊销确认语改成「所有设备同时掉线」。
 - `变更` `build_full_profile.py` 支持指定源配置与输出路径，可生成 `shared-100.ovpn`
   （7456 条路由内置、约 330KB；`route-nopull` 让服务端推送的路由被忽略，弱网也能握手）。
+- `新增` `--max-kb=N` 体积预算：OpenVPN Connect 对单个配置封顶 **256KB**，330KB 会直接报
+  `The file size exceeds the limit of 256 KB`（真机实测）。按前缀从粗到细保留到预算内，
+  240KB 时为 5475 条 / 覆盖 99.928%，实测导入后握手正常。README 附各精度对照表。
 - `提示` `shared --nopass` 生成「导入即连」的免密版本：文件本身就是通行证，
   谁拿到都能连；泄露后只能 `revoke shared` 让全部设备一起作废。
 
