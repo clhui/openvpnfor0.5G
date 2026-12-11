@@ -9,6 +9,22 @@
 
 ## 2026-12-12
 
+### 一份配置多端共用（shared 共享配置）
+
+- `新增` `openvpn-ce.sh shared [天数] [--nopass]`：导出一份 `shared.ovpn`，装到所有设备。
+  OpenVPN 默认一个 CN 只允许一条连接，第二台连上会把第一台顶下线；现在
+  `write_server_conf` 写入 `duplicate-cn`，同一张证书的多条连接各自分到不同的 tun IP
+  （实测 `10.8.0.4` / `.5` / `.6` 三条同时在线，`MULTI_sva: pool returned IPv4=...`）。
+- `新增` 共享证书名单 `/etc/openvpn/ce-shared.conf`。共用证书时用户名不可能等于 CN，
+  认证脚本对名单里的 CN 放开「用户名 == CN」这条校验，但账号密码仍逐个校验——
+  所以能按人停用（`passwd-del`），也能让所有设备一起失效（`revoke shared`）。
+- `新增` 面板「共享配置」区块：一键生成 / 下载；客户端表里 `shared` 行带「共享」标记，
+  吊销确认语改成「所有设备同时掉线」。
+- `变更` `build_full_profile.py` 支持指定源配置与输出路径，可生成 `shared-100.ovpn`
+  （7456 条路由内置、约 330KB；`route-nopull` 让服务端推送的路由被忽略，弱网也能握手）。
+- `提示` `shared --nopass` 生成「导入即连」的免密版本：文件本身就是通行证，
+  谁拿到都能连；泄露后只能 `revoke shared` 让全部设备一起作废。
+
 ### 面板 DNS 不再被 apply-routes 覆盖
 
 - `修复` 面板里改「分流精度」后，客户端 DNS 会被重置回 `1.1.1.1` / `8.8.8.8`。
