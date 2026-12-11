@@ -45,6 +45,9 @@ ROUTE_MAX_PREFIX=${ROUTE_MAX_PREFIX:-20}
 AUTH_MODE=${AUTH_MODE:-off}
 # 新签发客户端证书的默认有效期（天）
 CLIENT_DAYS=${CLIENT_DAYS:-365}
+# 检测到 Access Server 时是否直接停掉它（--stop-as）。
+# 默认 false：AS 可能是镜像预装的、也可能还在用，替用户做决定不合适。
+STOP_AS=${STOP_AS:-false}
 CN_CIDR_CACHE="/etc/openvpn/ce-cn-cidrs.txt"
 # 面板（openvpn-panel.py）维护的自定义分流规则，格式每行: via <IP或CIDR> / direct <IP或CIDR>
 EXTRA_ROUTES_FILE="/etc/openvpn/ce-extra-routes.conf"
@@ -151,6 +154,8 @@ install 选项:
   --route-prefix N  china-direct 下只保留前缀 ≤ N 的国内网段，默认 20
                     （约 2000 条 / 84KB；全部 7456 条会超出 iOS 256KB 上限）
   --route-full      不裁剪，保留全部国内网段（桌面端可用，iOS 会导入失败）
+  --stop-as         检测到 Access Server 时停用并禁用（systemctl disable），
+                    然后继续安装。会连带关掉 AS 上已有的连接，确认没在用再加
   -h, --help        显示帮助
 
 环境变量:
@@ -1350,6 +1355,7 @@ cmd_install() {
       --route-prefix) ROUTE_MAX_PREFIX="${2:?缺少前缀长度}"; shift 2 ;;
       --days)    CLIENT_DAYS="${2:?缺少天数}"; shift 2 ;;
       --auth)    AUTH_MODE="${2:?缺少 on/off}"; shift 2 ;;
+      --stop-as) STOP_AS=true; shift ;;
       -h|--help) usage; exit 0 ;;
       *) die "未知参数: $1" ;;
     esac
@@ -1385,9 +1391,25 @@ cmd_install() {
   log "=================================================="
 
   if systemctl is-active --quiet openvpnas 2>/dev/null; then
-    warn "检测到 OpenVPN Access Server 正在运行，两者会争抢端口。"
-    warn "如需保留 AS，请用 --port 指定其他端口（如 1195）。"
-    die "已中止，避免破坏现有服务"
+    if [[ "$STOP_AS" == "true" ]]; then
+      warn "检测到 Access Server 正在运行，按 --stop-as 停用并禁用（不会卸载，随时可恢复）"
+      systemctl stop openvpnas 2>/dev/null || true
+      systemctl disable openvpnas 2>/dev/null || true
+      # AS 的 as0t* 接口不随服务停止立刻消失，残留的话 NAT 规则会挂到不存在的网卡上
+      sleep 2
+      log "openvpnas 已停止。需要恢复: systemctl enable --now openvpnas"
+    else
+      warn "检测到 OpenVPN Access Server 正在运行，两者会争抢端口（1194/udp、443/tcp、943/tcp）。"
+      local as_ports
+      as_ports=$(ss -lntup 2>/dev/null | awk '/openvpn|as0t/ {print "    " $1, $5}' | sort -u)
+      [[ -n "$as_ports" ]] && { warn "它当前在监听："; printf '%s\n' "$as_ports" >&2; }
+      warn "两条路选一条："
+      warn "  A. 不再用 AS —— 停掉并禁用后重跑，命令后面加 --stop-as"
+      warn "       systemctl stop openvpnas && systemctl disable openvpnas"
+      warn "  B. 保留 AS —— 换端口并存（512MB 机器不建议，两套 VPN 各占一份内存）"
+      warn "       bash $0 install --port 1195 ..."
+      die "已中止，避免破坏现有服务"
+    fi
   fi
 
   if port_in_use "$VPN_PORT"; then

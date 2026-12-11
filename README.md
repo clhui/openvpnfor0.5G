@@ -259,6 +259,11 @@ curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/openvpn-c
 sudo bash openvpn-ce.sh install --split china-direct --clients phone,laptop
 ```
 
+> **机器上已经装了 Access Server？** 脚本会检测到 `openvpnas` 服务在跑并中止 ——
+> 两者要抢同一批端口（1194/udp、443/tcp、943/tcp）。确认不再用 AS，就在命令后加
+> `--stop-as`：停掉并 `disable`（**不卸载**，`systemctl enable --now openvpnas` 随时恢复）。
+> 要继续用 AS，就 `--port 1195` 换端口并存 —— 但两套 VPN 各占一份内存，512MB 机器不建议。
+
 ### 分流模式
 
 `--split` 决定客户端哪些流量走 VPN。国内网站打不开的问题就出在这一步：全局代理会让国内站点绕一圈美国再回来。
