@@ -275,6 +275,8 @@ sudo bash install-panel.sh --port 8080 --password '你的密码'
 - **服务健康**：VPN / dnsmasq / 面板三个服务的状态与一键重启
 - **DNS 策略**：分流（不阻断）／白名单管控（只放行列表内域名，其余返回 0.0.0.0）
 - **代理范围**：按域名或 IP/CIDR 指定「走 VPN」还是「直连」，支持批量导入和**规则命中测试**
+- **实验台**：把一批域名贴进来，三路 DNS（客户端 dnsmasq / 国内 / 上游）解析对比，
+  再逐个 IP 判定走 VPN 还是直连，可直接一键加成规则
 - **安全**：TOTP 二次验证、操作审计日志、PKI 备份下载
 
 > OpenVPN 只能按 IP 分流，域名在保存时会解析成当前 IP 写入配置。CDN 站点 IP 会变，
@@ -289,6 +291,9 @@ openvpn-panel.py --set-password '新密码'   # 重置面板密码
 openvpn-panel.py --totp-reset             # 手机丢了，清除二次验证
 openvpn-panel.py --audit 100              # 最近 100 条操作记录
 openvpn-panel.py --apply                  # 重新生成 dnsmasq 配置
+openvpn-panel.py --lab google.com baidu.com   # 实验台：看这些域名走 VPN 还是直连
+openvpn-panel.py --token phone            # 生成一次性下载链接
+openvpn-panel.py --bundle                 # 打包全部客户端配置到 /root
 sudo bash install-panel.sh --uninstall    # 卸载面板（不动 VPN）
 ```
 

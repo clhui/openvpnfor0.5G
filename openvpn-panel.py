@@ -8,6 +8,7 @@ OpenVPN 管理面板
   - 在线连接状态、服务健康与重启
   - DNS 策略：分流（不阻断） / 白名单管控
   - 代理范围：按域名或 IP/CIDR 指定走 VPN 或直连，支持批量导入与命中测试
+  - 实验台：贴一批域名，三路 DNS 解析对比 + 逐 IP 判定走向
   - TOTP 二次验证、操作审计、PKI 备份
 
 仅依赖 Python 标准库。
@@ -31,6 +32,7 @@ import tarfile
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -521,47 +523,115 @@ def read_split_mode(cfg):
     return "unknown"
 
 
-def decide_route(cfg, ip_str):
-    """判断某个 IP 的走向，用于界面上的规则命中测试"""
+def read_route_max_prefix(cfg):
+    """读 install_conf 里的 ROUTE_MAX_PREFIX；0 表示不裁剪"""
+    try:
+        with open(cfg["install_conf"], "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("ROUTE_MAX_PREFIX="):
+                    v = line.split("=", 1)[1].strip()
+                    return int(v) if v.lstrip("-").isdigit() else 0
+    except (OSError, ValueError):
+        pass
+    return 20
+
+
+def route_decision(cfg, ip_str):
+    """判定单个 IP 的实际走向。
+
+    返回 {'via': 'vpn'|'direct'|None, 'reason': str, 'note': str,
+          'prefix': int|None, 'net': str, 'mode': str}
+    via 为 None 表示判断不了。
+    """
+    d = {"via": None, "reason": "无法判断", "note": "",
+         "prefix": None, "net": "", "mode": "", "source": ""}
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
-        return "无法判断"
+        d["reason"] = "无法判断（不是合法 IP）"
+        return d
 
-    # 1. 面板自定义规则，最长前缀优先
-    best, best_len = None, -1
+    # 1. 面板自定义规则，最长前缀优先；写进 .ovpn 时不过滤，一定生效
+    best_via, best_net = None, None
     for e in cfg.get("routes", []):
         for t in e.get("ips", []):
             try:
                 net = ipaddress.ip_network(t, strict=False)
             except ValueError:
                 continue
-            if ip in net and net.prefixlen > best_len:
-                best, best_len = e.get("via"), net.prefixlen
-    if best:
-        return "走 VPN（面板规则 /%d）" % best_len if best == "vpn" \
-            else "直连（面板规则 /%d）" % best_len
+            if ip in net and (best_net is None or net.prefixlen > best_net.prefixlen):
+                best_via, best_net = e.get("via"), net
+    if best_via:
+        d["via"] = "vpn" if best_via == "vpn" else "direct"
+        d["prefix"], d["net"] = best_net.prefixlen, str(best_net)
+        d["source"] = "panel"
+        d["reason"] = "%s（面板规则 %s）" % (
+            "走 VPN" if d["via"] == "vpn" else "直连", best_net)
+        return d
 
     mode = read_split_mode(cfg)
+    d["mode"] = mode
     if mode == "all":
-        return "走 VPN（全局代理）"
+        d["via"], d["reason"] = "vpn", "走 VPN（全局代理）"
+        return d
+
     if mode == "china-direct":
         nets = cidr_list(cfg["cn_cidr_file"])
         if not nets:
-            return "走 VPN（国内清单缺失，已回退全局）"
+            d["via"], d["reason"] = "vpn", "走 VPN（国内清单缺失，已回退全局）"
+            return d
+        # 注意：.ovpn 只写 /MAXP 及更粗的国内段。所以「命中 /24」不等于「能直连」，
+        # 要看这条路径上有没有一条前缀够粗、真的被写进配置的网段。
+        kept, finest = None, None
+        maxp = read_route_max_prefix(cfg)
         for net in nets:
-            if ip in net:
-                return "直连（命中国内 IP 段）"
-        return "走 VPN（非国内 IP 段）"
+            if ip not in net:
+                continue
+            if finest is None or net.prefixlen > finest.prefixlen:
+                finest = net
+            if maxp <= 0 or net.prefixlen <= maxp:
+                if kept is None or net.prefixlen > kept.prefixlen:
+                    kept = net
+        if finest is None:
+            d["via"], d["reason"] = "vpn", "走 VPN（非国内 IP 段）"
+            return d
+        if kept is None:
+            d["via"] = "vpn"
+            d["prefix"], d["net"] = finest.prefixlen, str(finest)
+            d["reason"] = "走 VPN（国内段 %s 比 /%d 细，已被裁剪）" % (finest, maxp)
+            d["note"] = ("客户端 .ovpn 只保留 /%d 及更粗的国内网段，这一段不在里面，"
+                         "所以实际仍走 VPN" % maxp)
+            return d
+        d["via"] = "direct"
+        d["prefix"], d["net"] = kept.prefixlen, str(kept)
+        d["reason"] = "直连（命中国内 IP 段 %s）" % kept
+        return d
+
     if mode == "foreign":
         nets = cidr_list(cfg["foreign_cidr_file"])
         if not nets:
-            return "直连（国外清单缺失）"
+            d["via"], d["reason"] = "direct", "直连（国外清单缺失，没有路由可下发）"
+            return d
+        hit = None
         for net in nets:
-            if ip in net:
-                return "走 VPN（命中内置国外段）"
-        return "直连（不在内置国外段）"
-    return "无法判断（未读取到分流模式）"
+            if ip in net and (hit is None or net.prefixlen > hit.prefixlen):
+                hit = net
+        if hit is None:
+            d["via"], d["reason"] = "direct", "直连（不在内置国外段）"
+            return d
+        d["via"] = "vpn"
+        d["prefix"], d["net"] = hit.prefixlen, str(hit)
+        d["reason"] = "走 VPN（命中内置国外段 %s）" % hit
+        return d
+
+    d["reason"] = "无法判断（未读取到分流模式）"
+    return d
+
+
+def decide_route(cfg, ip_str):
+    """判断某个 IP 的走向，用于界面上的规则命中测试"""
+    d = route_decision(cfg, ip_str)
+    return d["reason"] + ("；" + d["note"] if d["note"] else "")
 
 
 def decide_dns(cfg, domain):
@@ -596,6 +666,241 @@ def explain(cfg, target):
     for ip in val:
         out.append("　%s → %s" % (ip, decide_route(cfg, ip)))
     return out
+
+
+# ---------------------------------------------------------------------------
+# 实验台：贴一批域名进来，看它们到底怎么走
+# ---------------------------------------------------------------------------
+_DNS_RCODES = {0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN",
+               4: "NOTIMP", 5: "REFUSED"}
+DNS_TIMEOUT = 2.0
+LAB_LIMIT = 30                  # 一次最多测这么多个目标
+
+
+def _dns_skip_name(buf, off):
+    while True:
+        if off >= len(buf):
+            raise ValueError("报文截断")
+        n = buf[off]
+        if n == 0:
+            return off + 1
+        if n & 0xC0 == 0xC0:
+            return off + 2
+        off += 1 + n
+
+
+def _dns_read_name(buf, off, depth=0):
+    if depth > 8:
+        return ""
+    parts = []
+    while off < len(buf):
+        n = buf[off]
+        if n == 0:
+            break
+        if n & 0xC0 == 0xC0:
+            if off + 1 >= len(buf):
+                break
+            ptr = ((n & 0x3F) << 8) | buf[off + 1]
+            parts.append(_dns_read_name(buf, ptr, depth + 1))
+            break
+        parts.append(buf[off + 1:off + 1 + n].decode("ascii", "replace"))
+        off += 1 + n
+    return ".".join(p for p in parts if p)
+
+
+def dns_query_a(server, name, timeout=DNS_TIMEOUT):
+    """自己发 DNS 报文查 A 记录，不依赖 dig/nslookup（标准库实现）。
+
+    返回 (ips, cname, err)；err 为 None 表示查询成功。
+    """
+    labels = [p for p in name.rstrip(".").split(".") if p]
+    if not labels:
+        return [], "", "空域名"
+    try:
+        qname = b"".join(bytes([len(p)]) + p.encode("idna") for p in labels)
+    except UnicodeError as e:
+        return [], "", "域名编码失败（%s）" % e
+    if len(qname) + 1 > 255:
+        return [], "", "域名过长"
+
+    qid = secrets.randbelow(0xFFFF)
+    pkt = (struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0)
+           + qname + b"\x00" + struct.pack(">HH", 1, 1))
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(pkt, (server, 53))
+        data, _ = sock.recvfrom(4096)
+    except socket.timeout:
+        return [], "", "超时（%s:53 无响应）" % server
+    except OSError as e:
+        return [], "", "查询失败（%s）" % e
+    finally:
+        sock.close()
+
+    if len(data) < 12:
+        return [], "", "响应过短"
+    rid, flags, qd, an, _ns, _ar = struct.unpack(">HHHHHH", data[:12])
+    if rid != qid:
+        return [], "", "响应 ID 不匹配"
+    if not flags & 0x8000:
+        return [], "", "收到的不是响应报文"
+    if flags & 0x0200:
+        return [], "", "响应被截断（TC=1），需要 TCP 才能取全"
+    rcode = flags & 0x000F
+    if rcode:
+        return [], "", "DNS 返回 %s" % _DNS_RCODES.get(rcode, "RCODE=%d" % rcode)
+
+    ips, cname = [], ""
+    off = 12
+    try:
+        for _ in range(qd):
+            off = _dns_skip_name(data, off) + 4
+        for _ in range(an):
+            off = _dns_skip_name(data, off)
+            if off + 10 > len(data):
+                break
+            rtype, rclass, _ttl, rdlen = struct.unpack(">HHIH", data[off:off + 10])
+            off += 10
+            if rtype == 5:
+                cname = _dns_read_name(data, off)
+            elif rtype == 1 and rclass == 1 and rdlen == 4:
+                ips.append(socket.inet_ntoa(data[off:off + 4]))
+            off += rdlen
+    except (ValueError, struct.error):
+        pass
+    return sorted(set(ips)), cname, None
+
+
+def parse_targets(text, limit=LAB_LIMIT):
+    """从粘贴的文本里提取域名 / IP / CIDR，去重保序。
+
+    容忍一行一个、逗号/空格/分号混排，以及整条 URL。
+    返回 (目标列表, 被忽略的片段数)。没有点号的碎片（多半是粘贴进来的
+    散文）直接跳过，免得堆一堆无意义的错误行。
+    """
+    out, seen, dropped = [], set(), 0
+    for chunk in re.split(r"[\s,，;；、]+", text or ""):
+        t = chunk.strip().strip("\"'`<>()[]")
+        if not t or t.startswith("#"):
+            continue
+        t = t.lower()
+        if "://" in t:
+            t = re.split(r"[/?#]", t.split("://", 1)[1], 1)[0]
+        elif not CIDR_RE.match(t):
+            t = t.split("/", 1)[0]
+        if not CIDR_RE.match(t) and ":" in t:
+            t = t.split(":", 1)[0]          # 去掉端口
+        t = t.strip(".")
+        if not t:
+            continue
+        if "." not in t:
+            dropped += 1
+            continue
+        if t in seen:
+            continue
+        seen.add(t)
+        out.append(t)
+        if len(out) >= limit:
+            break
+    return out, dropped
+
+
+def run_experiment(cfg, targets):
+    """对每个目标跑一遍完整链路：三路 DNS 解析 → 逐 IP 判定走向"""
+    vpn_dns = cfg.get("vpn_gateway", "10.8.0.1")
+    servers = (("客户端 dnsmasq", vpn_dns),
+               ("国内 DNS", cfg.get("cn_dns", "223.5.5.5")),
+               ("上游 DNS", cfg.get("upstream_dns", "1.1.1.1")))
+
+    rows, jobs = [], []
+    for t in targets:
+        row = {"target": t, "kind": "", "ips": [], "dns": {}, "items": [],
+               "error": "", "verdict": "", "blocked": False}
+        if CIDR_RE.match(t):
+            ip, pfx = t.split("/")
+            if _valid_ipv4(ip) and pfx.isdigit() and 0 <= int(pfx) <= 32:
+                row["kind"] = "cidr"
+                row["ips"] = [t]
+            else:
+                row["error"] = "CIDR 不合法"
+        elif IPV4_RE.match(t):
+            if _valid_ipv4(t):
+                row["kind"] = "ip"
+                row["ips"] = [t]
+            else:
+                row["error"] = "IP 不合法"
+        elif DOMAIN_RE.match(t):
+            row["kind"] = "domain"
+            for label, srv in servers:
+                jobs.append((len(rows), label, srv, t))
+        else:
+            row["error"] = "既不是 IP/CIDR，也不是合法域名"
+        rows.append(row)
+
+    if jobs:
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            futs = {pool.submit(dns_query_a, srv, name): (i, label, srv)
+                    for i, label, srv, name in jobs}
+            for fut in as_completed(futs):
+                i, label, srv = futs[fut]
+                try:
+                    ips, cname, err = fut.result()
+                except Exception as e:  # noqa: BLE001
+                    ips, cname, err = [], "", "查询异常（%s）" % e
+                rows[i]["dns"][label] = {"server": srv, "ips": ips,
+                                         "cname": cname, "err": err}
+
+    for row in rows:
+        if row["kind"] == "domain":
+            # 判定依据按可信度排序：客户端实际用的 dnsmasq → 国内 → 上游 → 系统
+            # 保证「显示出来的 IP」和「用来判定的 IP」始终是同一批
+            ips, used = [], ""
+            for label in ("客户端 dnsmasq", "国内 DNS", "上游 DNS"):
+                rec = row["dns"].get(label) or {}
+                if rec.get("ips"):
+                    ips, used = list(rec["ips"]), label
+                    break
+            if not ips:
+                try:
+                    infos = socket.getaddrinfo(row["target"], None, socket.AF_INET)
+                    ips = sorted({i[4][0] for i in infos})
+                    if ips:
+                        used = "系统解析"
+                except OSError:
+                    ips = []
+            row["decided_by"] = used
+            if not ips:
+                row["error"] = "解析不到 A 记录"
+            row["ips"] = ips[:16]
+            row["blocked"] = any(ip == "0.0.0.0" for ip in ips)
+
+        for ip in row["ips"]:
+            if ip == "0.0.0.0":
+                row["items"].append({"ip": ip, "via": "blocked",
+                                     "reason": "被拦截（DNS 返回 0.0.0.0）",
+                                     "note": "", "prefix": None, "net": "",
+                                     "mode": ""})
+                continue
+            # CIDR 按网络地址判断走向，但显示保留整段
+            d = route_decision(cfg, ip.split("/")[0])
+            d["ip"] = ip
+            row["items"].append(d)
+
+        vias = {i["via"] for i in row["items"]}
+        if not row["items"]:
+            row["verdict"] = "无结果"
+        elif "blocked" in vias:
+            row["verdict"] = "被拦截"
+        elif vias == {"vpn"}:
+            row["verdict"] = "全部走 VPN"
+        elif vias == {"direct"}:
+            row["verdict"] = "全部直连"
+        elif "vpn" in vias and "direct" in vias:
+            row["verdict"] = "混合"
+        else:
+            row["verdict"] = "无法判断"
+    return rows
 
 
 # ---------------------------------------------------------------------------
@@ -748,7 +1053,8 @@ def page(title, body, authed=True):
     if authed:
         nav = ('<div class="top"><div><h1>OpenVPN 管理面板</h1>'
                '<div class="sub" style="margin:0">客户端 · 分流 · 运维</div></div>'
-               '<div><a class="btn" href="/audit">审计日志</a> '
+               '<div><a class="btn" href="/lab">实验台</a> '
+               '<a class="btn" href="/audit">审计日志</a> '
                '<a class="btn" href="/logout">退出</a></div></div>')
     return (
         "<!doctype html><html lang=zh-CN><head><meta charset=utf-8>"
@@ -1128,6 +1434,148 @@ def audit_page(cfg, rows):
     return page("审计日志", body)
 
 
+def _lab_ips(rec, limit=4):
+    """把一条 DNS 查询记录渲染成简短文本"""
+    if not rec:
+        return "未查询"
+    if rec.get("err"):
+        return rec["err"]
+    ips = rec.get("ips") or []
+    if not ips:
+        return "无 A 记录"
+    shown = ", ".join(ips[:limit])
+    if len(ips) > limit:
+        shown += " …（共 %d 个）" % len(ips)
+    return shown
+
+
+LAB_TAG = {"全部走 VPN": "tag on", "全部直连": "tag", "混合": "tag",
+           "被拦截": "tag off", "无结果": "tag off", "无法判断": "tag off"}
+LAB_ORDER = ("全部走 VPN", "全部直连", "混合", "被拦截", "无结果", "无法判断")
+
+
+def render_lab_results(cfg, rows, text=""):
+    if not rows:
+        return ""
+
+    counts = {}
+    for r in rows:
+        counts[r["verdict"]] = counts.get(r["verdict"], 0) + 1
+    summary = "，".join("%d 个%s" % (counts[k], k) for k in LAB_ORDER if counts.get(k))
+    head = ('<div class="msg ok" style="margin-bottom:14px">共 %d 个目标：%s</div>'
+            % (len(rows), summary))
+
+    back = html.escape("/lab?q=" + urllib.parse.quote(text or ""), quote=True)
+    trs = []
+    for r in rows:
+        parts = []
+
+        if r["kind"] == "domain":
+            lines, base = [], None
+            for label in ("客户端 dnsmasq", "国内 DNS", "上游 DNS"):
+                rec = r["dns"].get(label)
+                if not rec:
+                    continue
+                txt = "%s（%s）%s" % (label, rec["server"], _lab_ips(rec))
+                if label == "客户端 dnsmasq":
+                    base = tuple(rec.get("ips") or ())
+                elif base and rec.get("ips") and tuple(rec["ips"]) != base:
+                    txt += "　← 与客户端结果不同"
+                lines.append(txt)
+            parts.append('<div class=mono style="line-height:1.8">%s</div>'
+                         % "<br>".join(html.escape(x) for x in lines))
+            used = r.get("decided_by") or ""
+            if used and used != "客户端 dnsmasq":
+                parts.append('<div class=hint style="margin-top:2px">判定依据：%s'
+                             '（客户端 dnsmasq 没给出结果）</div>' % html.escape(used))
+
+        if r["error"]:
+            parts.append('<div class="msg err" style="margin:6px 0 0">%s</div>'
+                         % html.escape(r["error"]))
+
+        for it in r["items"]:
+            line = html.escape("%s → %s" % (it["ip"], it["reason"]))
+            if it.get("note"):
+                line += ('<br><span style="color:#b45309">　　%s</span>'
+                         % html.escape(it["note"]))
+            parts.append('<div class=mono style="margin-top:5px">%s</div>' % line)
+
+        # 已经有这条规则，但这次解析到的 IP 不在规则里——CDN 换地址了
+        if r["kind"] == "domain" and r["items"]:
+            rule = next((e for e in cfg.get("routes", [])
+                         if e.get("target") == r["target"]), None)
+            if rule and not any(it.get("source") == "panel" for it in r["items"]):
+                parts.append(
+                    '<div class="msg warn" style="margin:8px 0 0;padding:8px 10px">'
+                    '已有规则「%s → %s」，但这次解析到的 IP 不在规则里（CDN 换了地址）。'
+                    '去「代理范围」点一次「重新解析」就能覆盖新 IP。</div>'
+                    % (html.escape(rule["target"]),
+                       "走 VPN" if rule.get("via") == "vpn" else "直连"))
+
+        if r["kind"]:
+            tgt = html.escape(r["target"], quote=True)
+            parts.append(
+                '<div style="margin-top:8px">'
+                '<form method=post action="/routes/add" style=display:inline>'
+                '<input type=hidden name=target value="%s">'
+                '<input type=hidden name=via value="vpn">'
+                '<input type=hidden name=back value="%s">'
+                '<button>加为走 VPN</button></form> '
+                '<form method=post action="/routes/add" style=display:inline>'
+                '<input type=hidden name=target value="%s">'
+                '<input type=hidden name=via value="direct">'
+                '<input type=hidden name=back value="%s">'
+                '<button>加为直连</button></form></div>'
+                % (tgt, back, tgt, back))
+
+        meta = "%d 个 IP" % len(r["ips"]) if r["ips"] else (r["kind"] or "-")
+        trs.append(
+            "<tr><td style='width:200px'><b>%s</b>"
+            "<div class=hint style='margin:2px 0 0'>%s</div></td>"
+            "<td><span class='%s'>%s</span>%s</td></tr>"
+            % (html.escape(r["target"]), html.escape(meta),
+               LAB_TAG.get(r["verdict"], "tag"), html.escape(r["verdict"]),
+               "".join(parts)))
+
+    return ('<div class="card"><h2>实验结果 <span class="tag">%d 个目标</span></h2>'
+            '%s<table><tr><th>目标</th><th>结果</th></tr>%s</table></div>'
+            % (len(rows), head, "".join(trs)))
+
+
+def lab_page(cfg, text="", rows=None, msg="", err="", dropped=0):
+    head = ""
+    if msg:
+        head += '<div class="msg ok">%s</div>' % html.escape(msg)
+    if err:
+        head += '<div class="msg err">%s</div>' % html.escape(err)
+
+    info = ("当前分流模式 <b>%s</b>，国内段裁剪到 /%d，自定义规则 %d 条。"
+            % (html.escape(read_split_mode(cfg)), read_route_max_prefix(cfg),
+               len(cfg.get("routes", []))))
+    if dropped:
+        info += "（另有 %d 个片段不像域名，已忽略）" % dropped
+    results = render_lab_results(cfg, rows, text) if rows is not None else ""
+
+    body = (
+        '<div class="card">'
+        '<h2>实验台 <span class="tag">贴域名，看它怎么走</span></h2>'
+        '<div class="hint" style="margin:-6px 0 12px">'
+        '把域名粘进来，一行一个，逗号空格混排也行；IP 和 CIDR 同样可以。'
+        '会分别用客户端实际使用的 dnsmasq、国内 DNS、上游 DNS 各解析一次，'
+        '再按当前分流模式判断每个 IP 走 VPN 还是直连。</div>'
+        '<form method=post action="/lab">'
+        '<textarea name="q" rows="6" placeholder="chatgpt.com&#10;www.google.com&#10;'
+        'github.com&#10;1.2.3.0/24">%s</textarea>'
+        '<div class="row" style="margin-top:10px">'
+        '<button class="primary">开始实验</button>'
+        '<span class="hint" style="margin:0">最多 %d 个目标，重复自动去重</span>'
+        '</div></form>'
+        '<div class="hint">%s</div>'
+        '</div>%s%s'
+        % (html.escape(text), LAB_LIMIT, info, head, results))
+    return page("实验台", body)
+
+
 # ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
@@ -1283,6 +1731,21 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/audit":
             self.send_html(audit_page(cfg, read_audit(cfg, 200)))
+            return
+
+        if path == "/lab":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            text = (qs.get("q") or [""])[0]
+            targets, dropped = parse_targets(text)
+            rows = None
+            if targets:
+                rows = run_experiment(cfg, targets)
+                audit(cfg, self.client_ip(), "lab", "%d 个目标" % len(targets))
+            self.send_html(lab_page(
+                cfg, text, rows,
+                msg=(qs.get("msg") or [""])[0],
+                err=(qs.get("err") or [""])[0],
+                dropped=dropped))
             return
 
         if path == "/backup":
@@ -1465,6 +1928,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/routes/add":
             target = form.get("target", "").strip().lower()
             via = "vpn" if form.get("via") == "vpn" else "direct"
+            back = form.get("back", "").strip()
             if not target:
                 self.go("err", "请输入域名或 IP")
                 return
@@ -1479,9 +1943,15 @@ class Handler(BaseHTTPRequestHandler):
             write_routes_file(cfg)
             ok, out = regenerate_clients(cfg)
             audit(cfg, ip, "route-add", "%s %s -> %s" % (target, via, ",".join(val)))
-            self.go("msg" if ok else "err",
-                    "%s %s → %s。%s" % (target, "走 VPN" if via == "vpn" else "直连",
-                                        ", ".join(val[:4]) + ("…" if len(val) > 4 else ""), out))
+            msg = "%s %s → %s。%s" % (target, "走 VPN" if via == "vpn" else "直连",
+                                      ", ".join(val[:4]) + ("…" if len(val) > 4 else ""), out)
+            # 从实验台点过来的，回实验台看规则生效后的结果
+            if back.startswith("/") and not back.startswith("//"):
+                key = "msg" if ok else "err"
+                sep = "&" if "?" in back else "?"
+                self.redirect("%s%s%s=%s" % (back, sep, key, urllib.parse.quote(msg)))
+                return
+            self.go("msg" if ok else "err", msg)
             return
 
         if path == "/routes/import":
@@ -1555,6 +2025,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.go("err", "请输入要测试的域名或 IP")
                 return
             self.redirect("/?probe=" + urllib.parse.quote(target))
+            return
+
+        # ---------- 实验台 ----------
+        if path == "/lab":
+            text = form.get("q", "")
+            targets, dropped = parse_targets(text)
+            if not targets:
+                self.send_html(lab_page(cfg, text, None,
+                                        err="没识别出任何域名或 IP，检查一下输入",
+                                        dropped=dropped))
+                return
+            rows = run_experiment(cfg, targets)
+            audit(cfg, ip, "lab", "%d 个目标" % len(targets))
+            self.send_html(lab_page(cfg, text, rows, dropped=dropped))
             return
 
         # ---------- 运维 ----------
@@ -1649,6 +2133,7 @@ USAGE = """OpenVPN 管理面板
   openvpn-panel.py --audit [N]        查看最近 N 条审计（默认 50）
   openvpn-panel.py --token <客户端>   生成一次性下载链接（复制到本地 curl 即可下载）
   openvpn-panel.py --bundle [路径]    打包全部客户端配置（默认 /root/*.tar.gz）
+  openvpn-panel.py --lab <域名...>    实验台：看这些域名会走 VPN 还是直连
   openvpn-panel.py -h                 显示本帮助
 
 配置文件: %s（可用环境变量 PANEL_CONFIG 覆盖）
@@ -1716,6 +2201,40 @@ def cli_audit(n=50):
     cfg = load_config()
     for line in read_audit(cfg, n):
         print(line)
+    return 0
+
+
+def cli_lab(argv):
+    """命令行版实验台：--lab chatgpt.com github.com"""
+    targets, dropped = parse_targets(" ".join(argv))
+    if not targets:
+        print("❌ 没识别出任何域名或 IP", file=sys.stderr)
+        return 2
+    if dropped:
+        print("（另有 %d 个片段不像域名，已忽略）" % dropped)
+    cfg = load_config()
+    rows = run_experiment(cfg, targets)
+    print("分流模式 %s · 国内段裁剪 /%d · 自定义规则 %d 条"
+          % (read_split_mode(cfg), read_route_max_prefix(cfg),
+             len(cfg.get("routes", []))))
+    print()
+    for r in rows:
+        print("● %s —— %s" % (r["target"], r["verdict"]))
+        if r["kind"] == "domain":
+            for label in ("客户端 dnsmasq", "国内 DNS", "上游 DNS"):
+                rec = r["dns"].get(label)
+                if rec:
+                    print("    %s（%s）%s" % (label, rec["server"], _lab_ips(rec, 3)))
+        if r["error"]:
+            print("    ! %s" % r["error"])
+        used = r.get("decided_by") or ""
+        if used and used != "客户端 dnsmasq":
+            print("    判定依据：%s（客户端 dnsmasq 没给出结果）" % used)
+        for it in r["items"]:
+            print("    %s → %s" % (it["ip"], it["reason"]))
+            if it.get("note"):
+                print("        %s" % it["note"])
+        print()
     return 0
 
 
@@ -1802,6 +2321,8 @@ def main():
         sys.exit(cli_token(args[1]))
     if args and args[0] == "--bundle":
         sys.exit(cli_bundle(args[1] if len(args) > 1 else ""))
+    if args and args[0] == "--lab":
+        sys.exit(cli_lab(args[1:]))
 
     CFG = load_config()
 
