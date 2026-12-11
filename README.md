@@ -440,7 +440,8 @@ openvpn-panel.py --bundle                 # 打包全部客户端配置到 /root
 sudo bash install-panel.sh --uninstall    # 卸载面板（不动 VPN）
 ```
 
-重跑 `install-panel.sh` 是安全的：会保留已有密码和面板里配好的规则。
+重跑 `install-panel.sh` 是安全的：会保留已有密码、面板里配好的规则，以及自签证书（指纹不变，
+浏览器不用再点一次「继续前往」）。确实要换证书就加 `--renew-cert`。
 
 > ⚠️ 面板默认是明文 HTTP，登录密码和含客户端证书的 `.ovpn` 会在公网裸传。加 `--tls` 启用自签 HTTPS，或用 `--bind 127.0.0.1` 配合 SSH 隧道访问。
 
