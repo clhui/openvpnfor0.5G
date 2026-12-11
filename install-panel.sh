@@ -163,7 +163,9 @@ local_panel_src() {
     [[ -f "$LOCAL_SRC" ]] || die "--from 指定的文件不存在: $LOCAL_SRC"
     printf '%s\n' "$LOCAL_SRC"; return 0
   fi
-  for cand in "$PWD/openvpn-panel.py" "/usr/local/sbin/openvpn-panel.py"; do
+  # 只看当前目录和脚本同目录；不能把安装目标 /usr/local/sbin 当源，
+  # 否则重跑安装脚本永远只会复制旧版，无法升级
+  for cand in "$PWD/openvpn-panel.py"; do
     [[ -f "$cand" ]] && { printf '%s\n' "$cand"; return 0; }
   done
   dir=$(dirname "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null || echo .)
@@ -299,7 +301,8 @@ check_dnsmasq_conf() {
     printf '%s\n' "$out" | sed 's/^/    /'
     return 1
   fi
-  log "dnsmasq 配置语法检查通过"
+  # 注意：dnsmasq --test 只查语法，不查「重复关键字」，以 restart 结果为准
+  info "dnsmasq 语法检查通过（重复关键字只有真正启动时才会报）"
   return 0
 }
 
