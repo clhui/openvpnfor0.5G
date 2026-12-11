@@ -1326,15 +1326,10 @@ def card_clients(cfg, clients):
                     '<span class="hint" style="margin:0">取消后必须有密码才能连</span>'
                     '</form>' % name)
             else:
-                np_form = (
-                    '<form method=post action="/clients/nopass" class="row" '
-                    'style="margin-top:6px" onsubmit="return confirm(&quot;'
-                    '免密后拿到这个 .ovpn 文件的人就能直接连，确定？&quot;)">'
-                    '<input type=hidden name=name value="%s">'
-                    '<input type=hidden name=op value="add">'
-                    '<button>设为免密</button>'
-                    '<span class="hint" style="margin:0">只凭证书连接，不弹密码框</span>'
-                    '</form>' % name)
+                # 面板上不再提供「设为免密」：免登录已经覆盖了它的全部实际用途，
+                # 而且免密的吊销只能靠吊销证书，比改密码麻烦。
+                # 真要用（比如设备存不了密码）走命令行：openvpn-ce.sh nopass <名>
+                np_form = ""
 
             detail = (
                 '<details style="margin-top:8px;text-align:left">'
@@ -1389,7 +1384,7 @@ def card_clients(cfg, clients):
                   '<button>关闭密码认证</button></form>')
         mode_hint = ('客户端连接时用户名填客户端名称，密码是下面设置的。'
                      '改密码不需要重新下载配置。'
-                     '想给某个配置免密，在它的「认证 / 密码 / 续期」里点「设为免密」。')
+                     '想让配置文件自己带凭据、导入就能连，点该行的「下载免登录」。')
     else:
         mode_tag = '<span class="tag">未开启</span>'
         toggle = ('<form method=post action="/auth/mode" style=display:inline '
@@ -1417,9 +1412,6 @@ def card_clients(cfg, clients):
         '</div>'
         '<div class="row" style="margin-top:8px">'
         '<input type="password" name="password" placeholder="连接密码（可留空，之后也能设）">'
-        '<label class=hint style="margin:0;display:flex;align-items:center;gap:6px">'
-        '<input type="checkbox" name="nopass" value="1" style="width:auto">'
-        '免密（只凭证书连接，不弹密码框）</label>'
         '</div>'
         '</form>'
         '<div class="row" style="margin-top:14px;padding-top:12px;'
@@ -2181,14 +2173,6 @@ class Handler(BaseHTTPRequestHandler):
                 self.go("err", "创建失败: " + out)
                 return
             msg = "客户端 %s 已创建" % name
-            if form.get("nopass") == "1":
-                nok, nout = set_client_nopass(cfg, name)
-                audit(cfg, ip, "client-nopass", "%s -> %s"
-                      % (name, "ok" if nok else nout[-80:]))
-                self.go("msg" if nok else "err",
-                        msg + ("，已设为免密（连接时不用输密码）"
-                               if nok else "，但设为免密失败: " + nout))
-                return
             password = form.get("password", "")
             if password:
                 if len(password) < 6:

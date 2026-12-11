@@ -305,8 +305,9 @@ openvpn-ce.sh nopass-list         # 看哪些是免密的
 openvpn-ce.sh nopass-del phone    # 恢复要密码（记得先 passwd 设一个）
 ```
 
-新建时也能一步到位：`openvpn-ce.sh add-client tv 30 --nopass`；面板里勾「免密」或多客户端
-那一行的「设为免密」按钮。
+> 面板上**不提供**「设为免密」入口：免登录已经覆盖了它的全部实际用途，而免密的吊销
+> 只能靠吊销证书，比改密码麻烦。确实需要（比如设备存不了密码）走命令行
+> `openvpn-ce.sh nopass <名>`，列表里会显示 `免密`。
 
 实现方式是服务端配 `auth-user-pass-optional`，由认证脚本先看**证书 CN 是否在免密名单**
 （`/etc/openvpn/ce-nopass.conf`）里，在名单里直接放行；不在名单里且没带密码的一律拒绝。
