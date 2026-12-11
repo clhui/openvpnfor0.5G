@@ -160,7 +160,7 @@ USAGE
 }
 
 require_root() {
-  [[ ${EUID:-$(id -u)} -eq 0 ]] || die "需要使用 root 运行（请加 sudo）"
+  [[ ${EUID:-$(id -u)} -eq 0 ]] || die "需要使用 root 运行（已是 root 直接跑，否则用 su - 或 sudo）"
 }
 
 load_state() {

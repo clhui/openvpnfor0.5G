@@ -452,11 +452,15 @@ print_summary() {
   printf '  密码    : %s\n' "$ADMIN_PASS"
   echo
   echo "  ── 常用操作 ──"
-  echo "  查看状态    : sudo ${PANEL_BIN} --status"
-  echo "  重置密码    : sudo ${PANEL_BIN} --set-password '<新密码>'"
-  echo "  重载白名单  : sudo ${PANEL_BIN} --apply"
-  echo "  服务日志    : sudo journalctl -u openvpn-panel -f"
-  echo "  卸载面板    : sudo bash install-panel.sh --uninstall"
+  # 有些精简系统（容器镜像 / 部分 VPS 模板）没装 sudo，
+  # 已经是 root 时提示里就别再带 sudo 了，照抄会报 command not found
+  local SUDO=""
+  [[ ${EUID:-$(id -u)} -eq 0 ]] || SUDO="sudo "
+  echo "  查看状态    : ${SUDO}${PANEL_BIN} --status"
+  echo "  重置密码    : ${SUDO}${PANEL_BIN} --set-password '<新密码>'"
+  echo "  重载白名单  : ${SUDO}${PANEL_BIN} --apply"
+  echo "  服务日志    : ${SUDO}journalctl -u openvpn-panel -f"
+  echo "  卸载面板    : ${SUDO}bash install-panel.sh --uninstall"
   echo
   echo "  ── 分流说明 ──"
   echo "  1. 客户端 DNS 已指向 ${VPN_GATEWAY}，由本机 dnsmasq 统一解析"
