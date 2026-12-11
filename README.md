@@ -265,7 +265,10 @@ sudo bash openvpn-ce.sh install --split china-direct --clients phone,laptop
 | `renew <名称> [天数]` | 续期：重新签发证书并重新导出配置（旧配置立即失效） |
 | `passwd <名称> <密码>` | 设置客户端连接密码 |
 | `passwd-del <名称>` | 清除客户端连接密码 |
-| `auth on\|off` | 开启/关闭用户名密码认证 |
+| `nopass <名称>` | 单个客户端免密：连接时不弹密码框 |
+| `nopass-del <名称>` | 取消免密，恢复要求密码 |
+| `nopass-list` | 列出免密客户端 |
+| `auth on\|off` | 开启/关闭用户名密码认证（全局） |
 | `apply-routes` | 重新生成服务端分流路由并重启（客户端不用重下配置） |
 | `revoke <名称>` | 吊销客户端 |
 | `status` | 查看服务状态与当前连接 |
@@ -288,6 +291,28 @@ openvpn-ce.sh auth on
 > ⚠️ 开启/关闭密码认证会重新生成全部 `.ovpn`，旧配置立即失效，需要重新下载。
 > 没设密码的客户端在开启后会连不上，先把密码设好再开。
 > 改密码本身不需要重新下载配置。
+
+### 给单个客户端免密
+
+密码认证是全局开关，但**免密可以按客户端单独设**——常见需求：手机那个配置不想每次输密码，
+给同事的临时配置要密码。
+
+```bash
+openvpn-ce.sh nopass phone        # phone 这个配置以后直接连
+openvpn-ce.sh nopass-list         # 看哪些是免密的
+openvpn-ce.sh nopass-del phone    # 恢复要密码（记得先 passwd 设一个）
+```
+
+新建时也能一步到位：`openvpn-ce.sh add-client tv 30 --nopass`；面板里勾「免密」或多客户端
+那一行的「设为免密」按钮。
+
+实现方式是服务端配 `auth-user-pass-optional`，由认证脚本先看**证书 CN 是否在免密名单**
+（`/etc/openvpn/ce-nopass.conf`）里，在名单里直接放行；不在名单里且没带密码的一律拒绝。
+所以删掉 `.ovpn` 里的 `auth-user-pass` 行并不能绕过密码——只会走到「没密码 → 拒绝」这条分支。
+用户名还必须与证书 CN 一致，避免拿 A 的证书配 B 的密码。
+
+> ⚠️ 免密意味着**拿到那个 `.ovpn` 文件的人就能连**。给这类配置设短有效期
+> （`renew <名称> 30`），文件外传后立刻 `revoke`。
 
 认证脚本是 `/usr/local/sbin/openvpn-ce-auth.py`，密码用 PBKDF2-SHA256 存在
 `/etc/openvpn/ce-users.conf`（`0640 root:nogroup`——因为 OpenVPN 降权后是以

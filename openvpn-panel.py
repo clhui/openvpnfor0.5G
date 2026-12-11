@@ -83,6 +83,7 @@ def load_config():
     cfg.setdefault("install_conf", "/etc/openvpn/ce-install.conf")
     cfg.setdefault("auth_script", "/usr/local/sbin/openvpn-ce-auth.py")
     cfg.setdefault("users_file", "/etc/openvpn/ce-users.conf")
+    cfg.setdefault("nopass_file", "/etc/openvpn/ce-nopass.conf")
     cfg.setdefault("cn_cidr_file", "/etc/openvpn/ce-cn-cidrs.txt")
     cfg.setdefault("foreign_cidr_file", "/etc/openvpn/ce-foreign-cidrs.txt")
     cfg.setdefault("services", ["openvpn-server@server", "dnsmasq", "openvpn-panel"])
@@ -388,6 +389,20 @@ def read_users_file(cfg):
     return names
 
 
+def read_nopass_file(cfg):
+    """读免密客户端名集合（只凭证书就能连的那些）"""
+    names = set()
+    try:
+        with open(cfg["nopass_file"], "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    names.add(line.lower())
+    except OSError:
+        pass
+    return names
+
+
 def cert_expiry(cfg, name):
     """读客户端证书到期时间，返回 (到期时间戳, 剩余天数)；读不到返回 (None, None)"""
     crt = os.path.join(cfg["pki_dir"], "issued", name + ".crt")
@@ -414,6 +429,7 @@ def list_clients(cfg):
     if not os.path.isdir(d):
         return []
     users = read_users_file(cfg)
+    nopass = read_nopass_file(cfg)
     out = []
     for name in sorted(os.listdir(d)):
         if not name.endswith(".ovpn"):
@@ -434,6 +450,7 @@ def list_clients(cfg):
             "expire": (time.strftime("%Y-%m-%d", time.localtime(ts))
                        if ts else "未知"),
             "has_password": cname.lower() in users,
+            "nopass": cname.lower() in nopass,
         })
     return out
 
@@ -495,6 +512,15 @@ def clear_client_password(cfg, name):
     if proc.returncode != 0:
         return False, (proc.stderr or proc.stdout).strip()[-200:] or "删除失败"
     return True, "ok"
+
+
+def set_client_nopass(cfg, name):
+    """设为免密：加进名单并重新导出该客户端配置（去掉 auth-user-pass）"""
+    return _run_ce(cfg, ["nopass", name], timeout=120)
+
+
+def clear_client_nopass(cfg, name):
+    return _run_ce(cfg, ["nopass-del", name], timeout=120)
 
 
 def set_auth_mode(cfg, mode):
@@ -1218,17 +1244,41 @@ def card_clients(cfg, clients):
                        '<div class=hint style="margin:2px 0 0">剩余 %d 天</div>'
                        % (color, html.escape(c["expire"]), left))
 
-            if c["has_password"]:
+            if c.get("nopass"):
+                pw = '<span class="tag">免密</span>'
+            elif c["has_password"]:
                 pw = '<span class="tag on">已设置</span>'
             elif auth_on:
                 pw = '<span class="tag off">未设置</span>'
             else:
                 pw = '<span class="tag">免密</span>'
 
+            # 免密开关：免密的不需要密码，非免密的必须有密码才能连
+            if c.get("nopass"):
+                np_form = (
+                    '<form method=post action="/clients/nopass" class="row" '
+                    'style="margin-top:6px">'
+                    '<input type=hidden name=name value="%s">'
+                    '<input type=hidden name=op value="del">'
+                    '<button>取消免密（改为要密码）</button>'
+                    '<span class="hint" style="margin:0">取消后必须有密码才能连</span>'
+                    '</form>' % name)
+            else:
+                np_form = (
+                    '<form method=post action="/clients/nopass" class="row" '
+                    'style="margin-top:6px" onsubmit="return confirm(&quot;'
+                    '免密后拿到这个 .ovpn 文件的人就能直接连，确定？&quot;)">'
+                    '<input type=hidden name=name value="%s">'
+                    '<input type=hidden name=op value="add">'
+                    '<button>设为免密</button>'
+                    '<span class="hint" style="margin:0">只凭证书连接，不弹密码框</span>'
+                    '</form>' % name)
+
             detail = (
                 '<details style="margin-top:8px;text-align:left">'
                 '<summary style="cursor:pointer;font-size:12px;color:#6b7280">'
-                '密码 / 续期</summary>'
+                '认证 / 密码 / 续期</summary>'
+                '%s'
                 '<form method=post action="/clients/passwd" class="row" '
                 'style="margin-top:8px">'
                 '<input type=hidden name=name value="%s">'
@@ -1244,7 +1294,7 @@ def card_clients(cfg, clients):
                 'style="width:88px" title="新的有效期（天）">'
                 '<button>续期</button>'
                 '<span class="hint" style="margin:0">重新签发，旧配置失效</span>'
-                '</form></details>' % (name, name))
+                '</form></details>' % (np_form, name, name))
 
             confirm = html.escape("吊销 %s 后该配置立即失效，确定？" % c["name"],
                                   quote=True)
@@ -1262,7 +1312,7 @@ def card_clients(cfg, clients):
                 '<button class="danger">吊销</button></form>%s</td></tr>'
                 % (name, c["size"], exp, pw, q, name, confirm, name, detail))
 
-        table = ("<table><tr><th>客户端</th><th>到期</th><th>密码</th><th></th></tr>"
+        table = ("<table><tr><th>客户端</th><th>到期</th><th>认证</th><th></th></tr>"
                  "%s</table>" % "".join(trs))
     else:
         table = '<div class="empty">还没有客户端配置，用下面的表单新建一个。</div>'
@@ -1274,7 +1324,8 @@ def card_clients(cfg, clients):
                   '<input type=hidden name=mode value=off>'
                   '<button>关闭密码认证</button></form>')
         mode_hint = ('客户端连接时用户名填客户端名称，密码是下面设置的。'
-                     '改密码不需要重新下载配置。')
+                     '改密码不需要重新下载配置。'
+                     '想给某个配置免密，在它的「认证 / 密码 / 续期」里点「设为免密」。')
     else:
         mode_tag = '<span class="tag">未开启</span>'
         toggle = ('<form method=post action="/auth/mode" style=display:inline '
@@ -1302,6 +1353,9 @@ def card_clients(cfg, clients):
         '</div>'
         '<div class="row" style="margin-top:8px">'
         '<input type="password" name="password" placeholder="连接密码（可留空，之后也能设）">'
+        '<label class=hint style="margin:0;display:flex;align-items:center;gap:6px">'
+        '<input type="checkbox" name="nopass" value="1" style="width:auto">'
+        '免密（只凭证书连接，不弹密码框）</label>'
         '</div>'
         '</form>'
         '<div class="row" style="margin-top:14px;padding-top:12px;'
@@ -2038,6 +2092,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.go("err", "创建失败: " + out)
                 return
             msg = "客户端 %s 已创建" % name
+            if form.get("nopass") == "1":
+                nok, nout = set_client_nopass(cfg, name)
+                audit(cfg, ip, "client-nopass", "%s -> %s"
+                      % (name, "ok" if nok else nout[-80:]))
+                self.go("msg" if nok else "err",
+                        msg + ("，已设为免密（连接时不用输密码）"
+                               if nok else "，但设为免密失败: " + nout))
+                return
             password = form.get("password", "")
             if password:
                 if len(password) < 6:
@@ -2075,6 +2137,32 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.go("msg", "%s 的密码已更新（用户名 %s），不用重新下载配置"
                         % (name, name))
+            return
+
+        if path == "/clients/nopass":
+            name = form.get("name", "").strip()
+            op = form.get("op", "add")
+            if not CLIENT_NAME_RE.match(name):
+                self.go("err", "名称不合法")
+                return
+            if op == "del":
+                ok, out = clear_client_nopass(cfg, name)
+                audit(cfg, ip, "client-nopass-del", "%s -> %s"
+                      % (name, "ok" if ok else out[-80:]))
+                if ok:
+                    self.go("msg", "%s 已取消免密，现在必须有密码才能连；"
+                                   "配置已重新生成，需要重新下载" % name)
+                else:
+                    self.go("err", "取消失败: " + out)
+                return
+            ok, out = set_client_nopass(cfg, name)
+            audit(cfg, ip, "client-nopass", "%s -> %s"
+                  % (name, "ok" if ok else out[-80:]))
+            if ok:
+                self.go("msg", "%s 已设为免密，连接时不再弹密码框；"
+                               "配置已重新生成，需要重新下载" % name)
+            else:
+                self.go("err", "设置失败: " + out)
             return
 
         if path == "/clients/renew":
@@ -2452,7 +2540,8 @@ def cli_status():
         left_txt = "—" if left is None else "%d 天" % left
         print("           - %s  到期 %s（剩余 %s）  %s"
               % (c["name"], c["expire"], left_txt,
-                 "已设密码" if c["has_password"] else "免密"))
+                 "免密（仅证书）" if c["nopass"]
+                 else ("已设密码" if c["has_password"] else "未设密码")))
     print("密码认证 : %s" % ("已开启" if read_auth_mode(cfg) == "on" else "未开启"))
     print("在线连接 : %s" % ("未知（读不到状态文件）" if online is None else "%d 个" % len(online)))
     for r in (online or []):

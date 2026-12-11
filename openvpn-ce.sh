@@ -106,6 +106,9 @@ NAT_SCRIPT="/usr/local/sbin/openvpn-nat.sh"
 NAT_UNIT="/etc/systemd/system/openvpn-nat.service"
 AUTH_SCRIPT="/usr/local/sbin/openvpn-ce-auth.py"
 USERS_FILE="/etc/openvpn/ce-users.conf"
+# 免密客户端名单：一行一个证书 CN。列在这里的客户端不需要用户名密码，
+# 只凭证书就能连（证书本身仍会校验，不是「谁都能连」）
+NOPASS_FILE="/etc/openvpn/ce-nopass.conf"
 
 # ---------------------------------------------------------------------------
 log()  { printf '%s\n' "$*"; }
@@ -116,11 +119,14 @@ usage() {
   cat <<'USAGE'
 用法:
   openvpn-ce.sh install [选项]      安装服务端
-  openvpn-ce.sh add-client <名称> [天数]   新增客户端（默认 365 天）
-  openvpn-ce.sh list                列出客户端（含到期时间、是否有密码）
+  openvpn-ce.sh add-client <名称> [天数] [--nopass]   新增客户端（默认 365 天）
+  openvpn-ce.sh list                列出客户端（到期时间、免密/密码状态）
   openvpn-ce.sh renew <名称> [天数]  续期：重新签发证书并重新导出配置
   openvpn-ce.sh passwd <名称> <密码>  设置客户端连接密码
   openvpn-ce.sh passwd-del <名称>   清除客户端连接密码
+  openvpn-ce.sh nopass <名称>       设为免密：该配置连接时不用输用户名密码
+  openvpn-ce.sh nopass-del <名称>   取消免密，恢复要求密码
+  openvpn-ce.sh nopass-list         列出免密客户端
   openvpn-ce.sh auth on|off         开启/关闭用户名密码认证
   openvpn-ce.sh apply-routes        重新生成服务端分流路由并重启（不用重下配置）
   openvpn-ce.sh revoke <名称>       吊销客户端
@@ -293,6 +299,13 @@ write_auth_script() {
   openvpn-ce-auth.py set <用户> <密码>   设置/更新密码
   openvpn-ce-auth.py del <用户>          删除密码
   openvpn-ce-auth.py list                列出已设置密码的用户
+  openvpn-ce-auth.py nopass <名称>       把该客户端加入免密名单
+  openvpn-ce-auth.py nopass-del <名称>   移出免密名单
+  openvpn-ce-auth.py nopass-list         列出免密客户端
+
+免密名单按证书 CN 匹配。服务端配了 auth-user-pass-optional，所以不带
+用户名密码的客户端也会调用本脚本——此时 username 为空，只能靠 CN 放行，
+不在名单里的一律拒绝，等于没有绕过密码的口子。
 
 密码用 PBKDF2-SHA256 存储，不落明文。
 退出码 0 表示认证通过，非 0 表示拒绝。
@@ -305,6 +318,7 @@ import secrets
 import sys
 
 USERS_FILE = "/etc/openvpn/ce-users.conf"
+NOPASS_FILE = "/etc/openvpn/ce-nopass.conf"
 ITERATIONS = 200000
 
 
@@ -343,6 +357,39 @@ def save_users(users):
         except OSError:
             pass
     os.replace(tmp, USERS_FILE)
+
+
+def load_nopass():
+    """免密名单，返回小写名字的集合"""
+    names = set()
+    try:
+        with open(NOPASS_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    names.add(line.lower())
+    except OSError:
+        pass
+    return names
+
+
+def save_nopass(names):
+    d = os.path.dirname(NOPASS_FILE)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = NOPASS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("# 由 openvpn-ce 管理，一行一个免密客户端名称\n")
+        for name in sorted(names):
+            f.write("%s\n" % name)
+    os.chmod(tmp, 0o640)
+    gid = _vpn_gid()
+    if gid >= 0:
+        try:
+            os.chown(tmp, 0, gid)
+        except OSError:
+            pass
+    os.replace(tmp, NOPASS_FILE)
 
 
 def _vpn_gid():
@@ -391,16 +438,30 @@ def lookup(users, user):
 
 
 def do_check(path):
+    cn = (os.environ.get("common_name") or "").strip()
+
+    # 免密名单里的客户端：证书已经通过校验了，直接放行。
+    # 名单按 CN 匹配，不按用户填的名字，客户端改用户名也绕不过去。
+    if cn and cn.lower() in load_nopass():
+        return 0
+
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()
     except OSError:
         return 1
-    if len(lines) < 2:
+    user = lines[0].strip() if len(lines) > 0 else ""
+    password = lines[1] if len(lines) > 1 else ""
+
+    # 没带密码又不在免密名单 → 拒绝。这里就是 auth-user-pass-optional
+    # 不会变成绕过口子的关键：删掉配置里的 auth-user-pass 只会走到这条。
+    if not user or not password:
         return 1
-    user, password = lines[0].strip(), lines[1]
-    if not user:
+
+    # 用户名必须与证书 CN 一致，避免「拿 A 的证书 + B 的密码」拼着用
+    if cn and user.lower() != cn.lower():
         return 1
+
     stored = lookup(load_users(), user)
     if not stored:
         return 1
@@ -436,6 +497,28 @@ def main():
         for name in sorted(load_users()):
             print(name)
         return 0
+    if cmd == "nopass":
+        if len(args) < 2:
+            print("用法: nopass <名称>", file=sys.stderr)
+            return 2
+        names = load_nopass()
+        names.add(args[1].lower())
+        save_nopass(names)
+        print("OK")
+        return 0
+    if cmd == "nopass-del":
+        if len(args) < 2:
+            print("用法: nopass-del <名称>", file=sys.stderr)
+            return 2
+        names = load_nopass()
+        names.discard(args[1].lower())
+        save_nopass(names)
+        print("OK")
+        return 0
+    if cmd == "nopass-list":
+        for name in sorted(load_nopass()):
+            print(name)
+        return 0
     return do_check(cmd)
 
 
@@ -451,6 +534,15 @@ PYEOF
   fi
   chgrp "$(vpn_group_name)" "$USERS_FILE" 2>/dev/null || true
   chmod 640 "$USERS_FILE"
+
+  # 免密名单：同样是 0640 + VPN 运行组，否则 nobody 读不到名单，
+  # 免密客户端会被当成「没密码」直接拒掉
+  if [[ ! -f "$NOPASS_FILE" ]]; then
+    printf '# 由 openvpn-ce 管理，一行一个免密客户端名称\n' > "$NOPASS_FILE"
+  fi
+  chgrp "$(vpn_group_name)" "$NOPASS_FILE" 2>/dev/null || true
+  chmod 640 "$NOPASS_FILE"
+
   log "✅ 认证脚本就绪: ${AUTH_SCRIPT}"
 }
 
@@ -489,12 +581,17 @@ write_server_conf() {
     gw_push='push "redirect-gateway def1 bypass-dhcp"'
   fi
 
-  # 证书之外再加一道用户名密码。注意不能配 auth-user-pass-optional：
-  # 那样客户端只要删掉配置里的 auth-user-pass 就能跳过密码直接连。
+  # 证书之外再加一道用户名密码。
+  #
+  # 这里必须带 auth-user-pass-optional，否则不带凭据的客户端根本不会
+  # 走到认证脚本，免密客户端就没法单独放行。之所以不怕它变成绕过口子：
+  # 认证脚本先看证书 CN 是否在免密名单里，不在名单里且没给密码的一律
+  # 拒绝（实测不带 auth-user-pass 时脚本仍会被调用，username 为空）。
   local auth_conf=""
   if [[ "$AUTH_MODE" == "on" ]]; then
     auth_conf="script-security 2
-auth-user-pass-verify ${AUTH_SCRIPT} via-file"
+auth-user-pass-verify ${AUTH_SCRIPT} via-file
+auth-user-pass-optional"
   fi
 
   # 分流路由由服务端下发，客户端配置只留证书
@@ -780,10 +877,16 @@ build_client() {
     fi
   fi
 
-  # 开了密码认证，配置里就要有 auth-user-pass，客户端会弹窗要用户名密码
-  local auth_line=""
+  # 开了密码认证、且这个客户端不在免密名单里，配置里才需要 auth-user-pass。
+  # 免密客户端不能带这行，否则客户端会弹窗要密码，白白多一步。
+  local auth_line="" auth_desc="仅证书"
   if [[ "$AUTH_MODE" == "on" ]]; then
-    auth_line="auth-user-pass"
+    if is_nopass "$name"; then
+      auth_desc="免密（仅证书）"
+    else
+      auth_line="auth-user-pass"
+      auth_desc="用户名密码"
+    fi
   fi
 
   mkdir -p "$CLIENT_DIR"
@@ -796,6 +899,7 @@ build_client() {
 # OpenVPN 客户端配置 - ${name}
 # 生成时间: $(date '+%Y-%m-%d %H:%M:%S')
 # 证书到期: ${not_after:-未知}
+# 认证方式: ${auth_desc}
 # 分流路由由服务端下发，这里只放证书，配置文件约 3KB
 client
 dev tun
@@ -863,7 +967,7 @@ list_clients() {
     return 0
   fi
   local found=false
-  printf '  %-18s %-8s %-12s %-6s %s\n' "名称" "状态" "到期" "剩余" "密码"
+  printf '  %-18s %-8s %-12s %-6s %s\n' "名称" "状态" "到期" "剩余" "认证"
   while IFS= read -r f; do
     local n
     n=$(basename "$f" .crt)
@@ -882,8 +986,10 @@ list_clients() {
     local left_txt="—"
     [[ -n "$left" ]] && left_txt="${left}天"
 
-    local has_pw="免密"
-    if [[ -f "$USERS_FILE" ]] && grep -qiE "^${n}:" "$USERS_FILE"; then
+    local has_pw="未设置"
+    if is_nopass "$n"; then
+      has_pw="免密"
+    elif [[ -f "$USERS_FILE" ]] && grep -qiE "^${n}:" "$USERS_FILE"; then
       has_pw="已设置"
     fi
 
@@ -944,6 +1050,55 @@ clear_client_password() {
   log "✅ 已清除 ${name} 的连接密码"
 }
 
+# 把某个客户端设为免密：加进名单 + 重新导出它的配置（去掉 auth-user-pass）
+set_client_nopass() {
+  local name="$1"
+  local pki="${EASYRSA_DIR}/pki"
+  [[ -f "${pki}/issued/${name}.crt" ]] || die "没有这个客户端: ${name}"
+
+  [[ -f "$AUTH_SCRIPT" ]] || write_auth_script
+  python3 "$AUTH_SCRIPT" nopass "$name" >/dev/null || die "写入免密名单失败"
+
+  build_client "$name" >/dev/null 2>&1 || warn "重新导出 ${name}.ovpn 失败，请手动执行 add-client ${name}"
+
+  log "✅ ${name} 已设为免密：连接时不再需要用户名密码"
+  if [[ "$AUTH_MODE" != "on" ]]; then
+    log "   （当前密码认证本来就是关的，所有客户端都免密）"
+  fi
+  log "   ⚠ 免密意味着拿到 ${name}.ovpn 文件的人就能连，"
+  log "     建议给这类配置设短有效期: $0 renew ${name} 30"
+}
+
+clear_client_nopass() {
+  local name="$1"
+  local pki="${EASYRSA_DIR}/pki"
+  [[ -f "$AUTH_SCRIPT" ]] || die "认证脚本不存在"
+  # 必须先确认证书还在：build_client 在证书缺失时会重新签发，
+  # 对一个已吊销的客户端执行本命令会把吊销掉的证书又签回来
+  [[ -f "${pki}/issued/${name}.crt" ]] || die "没有这个客户端: ${name}（可能已被吊销）"
+  python3 "$AUTH_SCRIPT" nopass-del "$name" >/dev/null || die "移出免密名单失败"
+  build_client "$name" >/dev/null 2>&1 || warn "重新导出 ${name}.ovpn 失败"
+
+  log "✅ ${name} 已移出免密名单，恢复需要用户名密码"
+  if [[ "$AUTH_MODE" == "on" ]] && ! python3 "$AUTH_SCRIPT" list 2>/dev/null | grep -qxF "$name"; then
+    warn "它还没有密码，现在连不上。先设置: $0 passwd ${name} <密码>"
+  fi
+}
+
+list_nopass() {
+  if [[ ! -f "$NOPASS_FILE" ]]; then
+    log "（无免密客户端）"
+    return 0
+  fi
+  local any=false n
+  while IFS= read -r n; do
+    [[ -z "$n" || "$n" == \#* ]] && continue
+    printf '  %s\n' "$n"
+    any=true
+  done < "$NOPASS_FILE"
+  [[ "$any" == true ]] || log "（无免密客户端）"
+}
+
 set_auth_mode() {
   local mode="$1"
   case "$mode" in
@@ -985,12 +1140,21 @@ set_auth_mode() {
   fi
 }
 
+# 该客户端是否在免密名单里（大小写不敏感，整行匹配）
+is_nopass() {
+  local n="$1"
+  [[ -f "$NOPASS_FILE" ]] || return 1
+  grep -qixF -- "$n" "$NOPASS_FILE" 2>/dev/null
+}
+
 list_missing_passwords() {
   local pki="${EASYRSA_DIR}/pki" n out=""
   for f in "${pki}"/issued/*.crt; do
     [[ -f "$f" ]] || continue
     n=$(basename "$f" .crt)
     [[ "$n" == "server" ]] && continue
+    # 免密客户端不需要密码，不算「缺密码」
+    is_nopass "$n" && continue
     if [[ ! -f "$USERS_FILE" ]] || ! grep -qiE "^${n}:" "$USERS_FILE"; then
       out="${out} ${n}"
     fi
@@ -1008,6 +1172,13 @@ revoke_client() {
   ./easyrsa --batch revoke "$name" >/dev/null 2>&1 || die "吊销失败"
   ./easyrsa gen-crl >/dev/null 2>&1 || true
   rm -f "${CLIENT_DIR}/${name}.ovpn"
+  # revoke 不动 reqs/private，留着会让同名重签报「文件已存在」；
+  # 顺手把它的密码和免密标记也清掉，别在名单里留幽灵
+  rm -f "${pki}/reqs/${name}.req" "${pki}/private/${name}.key"
+  if [[ -f "$AUTH_SCRIPT" ]]; then
+    python3 "$AUTH_SCRIPT" nopass-del "$name" >/dev/null 2>&1 || true
+    python3 "$AUTH_SCRIPT" del "$name" >/dev/null 2>&1 || true
+  fi
   systemctl restart openvpn-server@server.service >/dev/null 2>&1 || true
   log "✅ 客户端 ${name} 已吊销，配置已删除，CRL 已更新"
 }
@@ -1150,8 +1321,13 @@ main() {
 
   case "$cmd" in
     install)     load_state; cmd_install "$@" ;;
-    add-client)  load_state; [[ $# -ge 1 ]] || die "用法: add-client <名称> [天数]"
-                 build_client "$1" "${2:-}" ;;
+    add-client)  load_state; [[ $# -ge 1 ]] || die "用法: add-client <名称> [天数] [--nopass]"
+                 local _np=0 _pos=()
+                 for _a in "$@"; do
+                   if [[ "$_a" == "--nopass" ]]; then _np=1; else _pos+=("$_a"); fi
+                 done
+                 build_client "${_pos[0]}" "${_pos[1]:-}"
+                 [[ "$_np" == 1 ]] && set_client_nopass "${_pos[0]}" || true ;;
     list)        load_state; log "客户端列表:"; list_clients ;;
     renew)       load_state; [[ $# -ge 1 ]] || die "用法: renew <名称> [天数]"
                  renew_client "$1" "${2:-}" ;;
@@ -1159,6 +1335,11 @@ main() {
                  set_client_password "$1" "$2" ;;
     passwd-del)  load_state; [[ $# -ge 1 ]] || die "用法: passwd-del <名称>"
                  clear_client_password "$1" ;;
+    nopass)      load_state; [[ $# -ge 1 ]] || die "用法: nopass <名称>"
+                 set_client_nopass "$1" ;;
+    nopass-del)  load_state; [[ $# -ge 1 ]] || die "用法: nopass-del <名称>"
+                 clear_client_nopass "$1" ;;
+    nopass-list) load_state; log "免密客户端:"; list_nopass ;;
     auth)        load_state; [[ $# -ge 1 ]] || die "用法: auth on|off"
                  set_auth_mode "$1" ;;
     apply-routes) load_state; cmd_apply_routes ;;
