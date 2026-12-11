@@ -178,6 +178,8 @@ load_state() {
 
 save_state() {
   mkdir -p "$(dirname "$STATE_FILE")"
+  # VPN_DNS1/2 必须一起存：面板会把客户端 DNS 改成自己的 dnsmasq（10.8.0.1），
+  # 不落盘的话重装一次就退回默认的 1.1.1.1 / 8.8.8.8，白名单与分流规则随之失效
   cat > "$STATE_FILE" <<EOF
 VPN_PORT=${VPN_PORT}
 VPN_PROTO=${VPN_PROTO}
@@ -186,6 +188,8 @@ SPLIT_MODE=${SPLIT_MODE}
 ROUTE_MAX_PREFIX=${ROUTE_MAX_PREFIX}
 AUTH_MODE=${AUTH_MODE}
 CLIENT_DAYS=${CLIENT_DAYS}
+VPN_DNS1=${VPN_DNS1}
+VPN_DNS2=${VPN_DNS2}
 EOF
   chmod 600 "$STATE_FILE"
 
@@ -664,6 +668,13 @@ auth-user-pass-optional"
   local push_routes=""
   push_routes=$(render_push_routes) || true
 
+  # 面板会把客户端 DNS 指向自己的 dnsmasq，此时 DNS1 == DNS2：
+  # 重复下发没有意义，而且第二个 DNS 是绕过白名单 / 分流规则的常见口子
+  local dns_push="push \"dhcp-option DNS ${VPN_DNS1}\""
+  if [[ -n "${VPN_DNS2:-}" && "${VPN_DNS2}" != "${VPN_DNS1}" ]]; then
+    dns_push+=$'\n'"push \"dhcp-option DNS ${VPN_DNS2}\""
+  fi
+
   cat > "$conf" <<EOF
 # OpenVPN 社区版服务端配置（由 openvpn-ce.sh 生成）
 port ${VPN_PORT}
@@ -683,8 +694,7 @@ server ${VPN_NET} ${VPN_NETMASK}
 ifconfig-pool-persist ${SERVER_DIR}/ipp.txt
 
 ${gw_push}
-push "dhcp-option DNS ${VPN_DNS1}"
-push "dhcp-option DNS ${VPN_DNS2}"
+${dns_push}
 ${push_routes}
 
 keepalive 10 120
