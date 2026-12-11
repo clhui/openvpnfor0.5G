@@ -139,6 +139,7 @@ usage() {
   openvpn-ce.sh apply-routes        重新生成服务端分流路由并重启（不用重下配置）
   openvpn-ce.sh revoke <名称>       吊销客户端
   openvpn-ce.sh status              查看服务状态
+  openvpn-ce.sh diag                「连上了但没网」逐层体检（隧道 / 转发 / 解析）
 
 install 选项:
   --clients a,b,c   安装时一并创建的客户端（逗号分隔）
@@ -710,7 +711,26 @@ EOF
 enable_forwarding() {
   printf 'net.ipv4.ip_forward=1\n' > /etc/sysctl.d/99-openvpn-forward.conf
   sysctl -p /etc/sysctl.d/99-openvpn-forward.conf >/dev/null 2>&1 || true
+  if [[ "$(sysctl -n net.ipv4.ip_forward 2>/dev/null)" != "1" ]]; then
+    die "IP 转发没能打开（net.ipv4.ip_forward != 1）。没有它客户端能连上但上不了网"
+  fi
   log "✅ 已开启 IP 转发"
+}
+
+# iptables 不是所有镜像都自带：Debian 12 / Ubuntu 24 的精简镜像里可能没有，
+# 而 setup_nat 的脚本在缺命令时会静默失败 —— 表现就是「能连上，但没网」。
+ensure_iptables() {
+  command -v iptables >/dev/null 2>&1 && return 0
+  log "未检测到 iptables，正在安装 ..."
+  if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y iptables >/dev/null 2>&1 || true
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y iptables >/dev/null 2>&1 || true
+  elif command -v yum >/dev/null 2>&1; then
+    yum install -y iptables >/dev/null 2>&1 || true
+  fi
+  command -v iptables >/dev/null 2>&1 \
+    || die "iptables 不可用，无法配置 NAT（客户端会「能连上但没网」）。请先装 iptables 再重跑"
 }
 
 detect_default_iface() {
@@ -722,6 +742,7 @@ detect_default_iface() {
 
 setup_nat() {
   local iface
+  ensure_iptables
   iface=$(detect_default_iface)
   log "正在配置 NAT（出口网卡 ${iface}）..."
 
@@ -731,16 +752,26 @@ setup_nat() {
 set -u
 IFACE="${iface}"
 SUBNET="${VPN_SUBNET}"
+# 缺 iptables 时不要静默成功，否则表现成「VPN 连上了但没网」，极难查
+command -v iptables >/dev/null 2>&1 || { echo "iptables 不存在" >&2; exit 1; }
 iptables -t nat -C POSTROUTING -s "\$SUBNET" -o "\$IFACE" -j MASQUERADE 2>/dev/null \\
-  || iptables -t nat -A POSTROUTING -s "\$SUBNET" -o "\$IFACE" -j MASQUERADE
+  || iptables -t nat -A POSTROUTING -s "\$SUBNET" -o "\$IFACE" -j MASQUERADE || exit 1
 iptables -C FORWARD -i tun0 -j ACCEPT 2>/dev/null \\
-  || iptables -A FORWARD -i tun0 -j ACCEPT
+  || iptables -A FORWARD -i tun0 -j ACCEPT || exit 1
 iptables -C FORWARD -o tun0 -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null \\
-  || iptables -A FORWARD -o tun0 -m state --state RELATED,ESTABLISHED -j ACCEPT
+  || iptables -A FORWARD -o tun0 -m state --state RELATED,ESTABLISHED -j ACCEPT || exit 1
 exit 0
 EOF
   chmod +x "$NAT_SCRIPT"
-  "$NAT_SCRIPT"
+  if ! "$NAT_SCRIPT"; then
+    die "NAT 规则写入失败（出口网卡 ${iface}）。请手工检查: iptables -t nat -L POSTROUTING -n"
+  fi
+
+  # 写完立刻回读一次：规则「以为写进去了」和「真的在表里」是两件事
+  if ! iptables -t nat -C POSTROUTING -s "$VPN_SUBNET" -o "$iface" -j MASQUERADE 2>/dev/null; then
+    die "NAT 规则没生效（出口网卡 ${iface}）。客户端会「能连上但没网」。
+  手工排查: ip -4 route show default; iptables -t nat -L POSTROUTING -n -v"
+  fi
 
   cat > "$NAT_UNIT" <<EOF
 [Unit]
@@ -1489,6 +1520,112 @@ cmd_status() {
   fi
 }
 
+# ---------------------------------------------------------------------------
+# diag：一条命令回答「连上了为什么没网」
+#
+# 分层查，因为「没网」在客户端看起来一模一样，成因却分三层：
+#   隧道层（tun0 起没起） → 转发层（ip_forward / NAT / FORWARD） → 解析层（DNS）
+# 每层都给结论，不用用户自己对着 iptables 猜。
+# ---------------------------------------------------------------------------
+cmd_diag() {
+  local gw iface ok=0 fail=0
+  gw="$(printf '%s' "$VPN_NET" | awk -F. '{print $1"."$2"."$3".1"}')"
+  iface=$(detect_default_iface)
+
+  _ok()   { printf '  \033[32m✓\033[0m %s\n' "$1"; ok=$((ok+1)); }
+  _bad()  { printf '  \033[31m✗\033[0m %s\n' "$1"; fail=$((fail+1)); }
+  _note() { printf '    %s\n' "$1"; }
+
+  log "── 1. 隧道 ──"
+  if systemctl is-active --quiet openvpn-server@server 2>/dev/null; then
+    _ok "openvpn-server@server 在运行"
+  else
+    _bad "openvpn-server@server 没运行"
+    _note "journalctl -u openvpn-server@server -n 30 --no-pager"
+  fi
+  if ip link show tun0 >/dev/null 2>&1; then
+    _ok "tun0 存在（$(ip -4 -o addr show tun0 2>/dev/null | awk '{print $4}' | head -1)）"
+  else
+    _bad "tun0 不存在 —— 没有客户端连上来时这是正常的；有连接时说明服务没起好"
+  fi
+
+  log ""
+  log "── 2. 转发（这一层断了就是「能连上但没网」）──"
+  if [[ "$(sysctl -n net.ipv4.ip_forward 2>/dev/null)" == "1" ]]; then
+    _ok "net.ipv4.ip_forward = 1"
+  else
+    _bad "net.ipv4.ip_forward != 1 —— 内核不转发，出不去"
+    _note "sysctl -w net.ipv4.ip_forward=1 && echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/99-openvpn-forward.conf"
+  fi
+  if command -v iptables >/dev/null 2>&1; then
+    _ok "iptables 可用"
+  else
+    _bad "iptables 不存在 —— NAT 根本写不进去（精简镜像常见）"
+    _note "apt install -y iptables   或   dnf install -y iptables"
+  fi
+  _note "默认路由出口网卡: ${iface}"
+  if iptables -t nat -C POSTROUTING -s "$VPN_SUBNET" -o "$iface" -j MASQUERADE 2>/dev/null; then
+    _ok "NAT（MASQUERADE）规则在，出口 ${iface}"
+  else
+    _bad "缺 NAT 规则 —— 客户端能 ping 通 ${gw}，但出不了公网"
+    _note "重新应用: bash $0 install 里那段 NAT，或手工:"
+    _note "iptables -t nat -A POSTROUTING -s ${VPN_SUBNET} -o ${iface} -j MASQUERADE"
+  fi
+  if iptables -C FORWARD -i tun0 -j ACCEPT 2>/dev/null; then
+    _ok "FORWARD 放行 tun0 入向"
+  else
+    _bad "FORWARD 没放行 tun0 入向"
+    _note "iptables -A FORWARD -i tun0 -j ACCEPT"
+  fi
+  local fwd_policy
+  fwd_policy=$(iptables -S 2>/dev/null | awk '/^-P FORWARD/ {print $3}')
+  [[ -n "$fwd_policy" ]] && _note "FORWARD 默认策略: ${fwd_policy}（有上面的 ACCEPT 就不受它影响）"
+
+  log ""
+  log "── 3. 解析（这一层断了是「IP 能通、域名全挂」）──"
+  local pushed
+  pushed=$(grep -oE '^push "dhcp-option DNS [^"]+"' "${SERVER_DIR}/server.conf" 2>/dev/null \
+           | awk '{print $4}' | tr -d '"' | paste -sd, -)
+  if [[ -n "$pushed" ]]; then
+    _note "下发给客户端的 DNS: ${pushed}"
+  else
+    _note "服务端没下发 DNS，客户端用自己原来的"
+  fi
+  if printf '%s' "$pushed" | grep -q "$gw"; then
+    # DNS 指向 VPN 网关，就必须有东西在网关上应答 53
+    if systemctl is-active --quiet dnsmasq 2>/dev/null; then
+      _ok "dnsmasq 在运行（DNS 指向 ${gw}，必须有它）"
+    else
+      _bad "客户端 DNS 指向 ${gw}，但 dnsmasq 没运行 —— 所有域名都会解析失败"
+      _note "systemctl restart dnsmasq; journalctl -u dnsmasq -n 20 --no-pager"
+    fi
+    if ss -lun 2>/dev/null | grep -q "${gw}:53"; then
+      _ok "dnsmasq 正在 ${gw}:53 监听"
+    else
+      _bad "没有进程在 ${gw}:53 监听"
+      _note "检查 /etc/dnsmasq.d/00-openvpn-panel-base.conf 里的 listen-address"
+    fi
+  fi
+  # 上游是否可达，直接决定「域名能不能解析出来」
+  if command -v dig >/dev/null 2>&1; then
+    if dig +short +time=3 +tries=1 @1.1.1.1 baidu.com >/dev/null 2>&1; then
+      _ok "本机到上游 DNS 1.1.1.1 可达"
+    else
+      _bad "本机连不上上游 DNS 1.1.1.1 —— 换个上游（如 223.5.5.5）"
+    fi
+  fi
+
+  log ""
+  log "── 结论 ──"
+  if [[ $fail -eq 0 ]]; then
+    log "  ${ok} 项全通。若客户端仍没网，问题在客户端侧："
+    _note "Windows: ipconfig /all 看 DNS 与默认网关；关掉「使用远程网关」以外的本地代理/VPN"
+    _note "手机: 关掉省电模式与「私有 DNS」，私有 DNS 会绕过下发的 10.8.0.1"
+  else
+    log "  上面 ${fail} 项有问题，按提示修完再跑一次 diag。"
+  fi
+}
+
 main() {
   local cmd="${1:-}"
 
@@ -1530,6 +1667,7 @@ main() {
     apply-routes) load_state; cmd_apply_routes ;;
     revoke)      load_state; [[ $# -ge 1 ]] || die "用法: revoke <名称>"; revoke_client "$1" ;;
     status)      cmd_status ;;
+    diag)        load_state; cmd_diag ;;
     -h|--help|"") usage ;;
     *)           die "未知命令: $cmd（使用 -h 查看帮助）" ;;
   esac

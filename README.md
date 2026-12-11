@@ -310,6 +310,7 @@ sudo bash openvpn-ce.sh install --split china-direct --clients phone,laptop
 | `apply-routes` | 重新生成服务端分流路由并重启（客户端不用重下配置） |
 | `revoke <名称>` | 吊销客户端 |
 | `status` | 查看服务状态与当前连接 |
+| `diag` | 「连上了但没网」逐层体检：隧道 / 转发（ip_forward、NAT、FORWARD）/ 解析（DNS） |
 
 ### 有效期与密码
 
