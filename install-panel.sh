@@ -12,6 +12,7 @@
 #   bash install-panel.sh                       # 全部默认
 #   bash install-panel.sh --port 8080 --password 'MyPass123'
 #   bash install-panel.sh --tls                 # 自签 HTTPS
+#   bash install-panel.sh --tls --renew-cert    # 强制换一张新的自签证书
 #   bash install-panel.sh --uninstall
 #
 # 说明:
@@ -45,6 +46,7 @@ CLIENT_DIR="/root/openvpn-clients"
 ADMIN_PASS=""
 LOCAL_SRC=""
 USE_TLS=false
+ROTATE_CERT=false
 DO_FIREWALL=true
 DO_UNINSTALL=false
 
@@ -72,6 +74,7 @@ OpenVPN 管理面板 · 安装脚本
   --clients-dir DIR 客户端 .ovpn 存放目录，默认 /root/openvpn-clients
   --from PATH       使用本地 openvpn-panel.py，不联网下载
   --tls             用自签证书启用 HTTPS（浏览器会提示不安全）
+  --renew-cert      强制重新生成自签证书（默认沿用已有证书，指纹不变）
   --no-firewall     不改动防火墙
   --uninstall       卸载面板（不动 VPN 服务和客户端配置）
   -h, --help        显示本帮助
@@ -96,6 +99,7 @@ parse_args() {
       --clients-dir) CLIENT_DIR="${2:-}"; shift 2 ;;
       --from)        LOCAL_SRC="${2:-}"; shift 2 ;;
       --tls)         USE_TLS=true; shift ;;
+      --renew-cert)  ROTATE_CERT=true; shift ;;
       --no-firewall) DO_FIREWALL=false; shift ;;
       --uninstall)   DO_UNINSTALL=true; shift ;;
       -h|--help)     usage; exit 0 ;;
@@ -263,19 +267,50 @@ PY
 TLS_CERT=""
 TLS_KEY=""
 
+# 已有证书是否还能用：文件齐、未临近过期、CN 正确、私钥与证书配对
+tls_cert_usable() {
+  local cert="$1" key="$2" pub_cert pub_key
+  [[ -f "$cert" && -f "$key" ]] || return 1
+  # 剩余有效期不足 7 天就当不可用，避免装完没多久就过期
+  openssl x509 -in "$cert" -noout -checkend 604800 >/dev/null 2>&1 || return 1
+  openssl x509 -in "$cert" -noout -subject 2>/dev/null | grep -q 'CN *= *openvpn-panel' || return 1
+  pub_cert=$(openssl x509 -in "$cert" -noout -pubkey 2>/dev/null \
+             | openssl pkey -pubin -outform der 2>/dev/null | md5sum | cut -d' ' -f1)
+  pub_key=$(openssl pkey -in "$key" -pubout -outform der 2>/dev/null | md5sum | cut -d' ' -f1)
+  [[ -n "$pub_cert" && "$pub_cert" = "$pub_key" ]]
+}
+
+cert_fingerprint() {
+  openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null \
+    | sed 's/^.*=//' | tr -d ':' | cut -c1-16
+}
+
 make_tls_cert() {
   command -v openssl >/dev/null 2>&1 || { warn "缺少 openssl，跳过 --tls"; return 1; }
   install -d -m 0700 "${PANEL_DIR}/tls"
+  local cert="${PANEL_DIR}/tls/panel.crt" key="${PANEL_DIR}/tls/panel.key"
+
+  # 默认沿用已有证书：重装不该让浏览器里已信任的指纹失效
+  # （之前每次装都重新签发，浏览器会重新报「不安全」，客户端固定的指纹也会报变）
+  if ! $ROTATE_CERT && tls_cert_usable "$cert" "$key"; then
+    TLS_CERT="$cert"
+    TLS_KEY="$key"
+    log "沿用已有自签证书: ${cert}（SHA256 前 16 位 $(cert_fingerprint "$cert")）"
+    info "证书到期时间: $(openssl x509 -in "$cert" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')"
+    info "需要换新证书时加 --renew-cert"
+    return 0
+  fi
+
   if ! openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes \
-        -keyout "${PANEL_DIR}/tls/panel.key" -out "${PANEL_DIR}/tls/panel.crt" \
+        -keyout "$key" -out "$cert" \
         -subj "/CN=openvpn-panel" >/dev/null 2>&1; then
     warn "生成自签证书失败，回退到 HTTP"
     return 1
   fi
-  chmod 0600 "${PANEL_DIR}/tls/panel.key"
-  TLS_CERT="${PANEL_DIR}/tls/panel.crt"
-  TLS_KEY="${PANEL_DIR}/tls/panel.key"
-  log "已生成自签证书: ${TLS_CERT}"
+  chmod 0600 "$key"
+  TLS_CERT="$cert"
+  TLS_KEY="$key"
+  log "已生成自签证书: ${TLS_CERT}（SHA256 前 16 位 $(cert_fingerprint "$cert")）"
   return 0
 }
 
