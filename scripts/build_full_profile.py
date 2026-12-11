@@ -12,10 +12,12 @@
 #   MAX_PROFILE_SIZE = 262144   解析后 profile 的上限（不是文件大小）
 #   OPT_OVERHEAD     = 64       每个选项额外记 64 字节
 #   TERM_OVERHEAD    = 16       每个参数额外记 16 字节
-# 所以一条 `route 1.0.1.0 255.255.255.0 net_gateway` 要记 148 字节，
-# 7456 条就是 1.1MB —— 文件压到 239KB 也没用，解析时照样报
-# ERR_INVALID_CONFIG: option_error: profile is too large（真机实测两轮）。
-# 结论：手机上能塞下的路由比服务端 push 的 /20 还少，别把路由写进手机配置。
+# 所以一条 `route 1.0.1.0 255.255.255.0 net_gateway` 要记 168 字节
+# （整行文本 + 选项 64 + 4 个 token×16，指令名本身也算一个 token），
+# 7456 条 = 1267KB —— 文件压到 73KB 也没用，解析时照样报
+# ERR_INVALID_CONFIG: option_error: profile is too large（真机实测三轮）。
+# 能塞下的上限约 1509 条（98.3%），比服务端 push 的 /20（1979 条 / 98.87%）还少。
+# 结论：OpenVPN Connect 上别把路由写进配置，用 2.8KB 标准版走 push。
 import ipaddress
 import os
 import re
@@ -41,23 +43,28 @@ def route_line(net):
 
 
 def route_cost(net):
-    return (len("route") + len(str(net.network_address)) + len(str(net.netmask))
-            + len("net_gateway") + 3 * TERM_OVERHEAD + OPT_OVERHEAD)
+    """一条 route 的计费：整行文本字节 + 选项 64 + 4 个 token×16（指令名也算一个 token）"""
+    return len(route_line(net)) + 1 + OPT_OVERHEAD + 4 * TERM_OVERHEAD
+
+
+def profile_cost(text):
+    """按 ovpn3 的算法核算整份配置：先 add_string(整段)，再每选项 64、每 token 16"""
+    nopt = nterm = 0
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("<"):
+            nopt += 1          # inline 块（PEM）整块算一个选项
+            continue
+        nopt += 1
+        nterm += len(s.split())
+    return len(text.encode()) + nopt * OPT_OVERHEAD + nterm * TERM_OVERHEAD
 
 
 def fixed_cost(src):
-    """源配置里除路由以外部分的计费（PEM 块整块算一个选项）"""
-    text = "\n".join(src)
-    pem = sum(len(m) for m in re.findall(r"<[a-z0-9-]+>.*?</[a-z0-9-]+>", text, re.S))
-    text = re.sub(r"<[a-z0-9-]+>.*?</[a-z0-9-]+>", "", text, flags=re.S)
-    total = pem
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        terms = line.split()
-        total += sum(len(t) for t in terms) + len(terms) * TERM_OVERHEAD + OPT_OVERHEAD
-    return total
+    """源配置里除路由以外部分的计费"""
+    return profile_cost("\n".join(src))
 
 
 def build(src, nets):
@@ -86,7 +93,8 @@ def main():
 
     chosen = nets
     if MAX_KB > 0:
-        budget = MAX_KB * 1024 - fixed_cost(src)
+        # 1KB 余量：注释行与 build() 追加的指令也要计费，避免卡在上限边缘
+        budget = MAX_KB * 1024 - fixed_cost(src) - 1024
         used, keep = 0, []
         for n in sorted(nets, key=lambda x: (x.prefixlen, int(x.network_address))):
             c = route_cost(n)
@@ -98,12 +106,14 @@ def main():
 
     txt = build(src, chosen)
     open(OUT, "w", encoding="utf-8", newline="\n").write(txt)
-    footprint = fixed_cost(src) + sum(route_cost(n) for n in chosen)
+    footprint = profile_cost(txt)
     print("路由条数: %d / %d" % (len(chosen), len(nets)))
     print("覆盖地址: %.3f%%" % (sum(n.num_addresses for n in chosen) / total_addr * 100))
     print("文件大小: %.0f KB" % (len(txt.encode()) / 1024))
-    print("ovpn3 计费: %.0f KB%s" % (footprint / 1024,
-                                     "（上限 %d KB）" % MAX_KB if MAX_KB else ""))
+    print("ovpn3 计费: %.1f KB = %d 字节%s" % (footprint / 1024, footprint,
+                                              "（上限 %d KB）" % MAX_KB if MAX_KB else ""))
+    if footprint > 262144:
+        print("⚠ 超过 MAX_PROFILE_SIZE(262144)：OpenVPN Connect 会报 profile is too large")
     print("凭据内嵌:", "<auth-user-pass>" in txt, "| route-nopull:", "route-nopull" in txt)
 
 

@@ -22,17 +22,17 @@
   吊销确认语改成「所有设备同时掉线」。
 - `变更` `build_full_profile.py` 支持指定源配置与输出路径，可生成 `shared-100.ovpn`
   （7456 条路由内置、约 330KB；`route-nopull` 让服务端推送的路由被忽略，弱网也能握手）。
-- `新增` `--max-kb=N` 体积预算。OpenVPN Connect（ovpn3 核心）有两道检查：文件字节 ≤256KB，
-  **解析后**的 profile 体积也 ≤256KB，且每个选项额外记 64 字节、每个参数再记 16 字节
-  （`ProfileParseLimits::MAX_PROFILE_SIZE=262144` / `OPT_OVERHEAD=64` / `TERM_OVERHEAD=16`），
-  一条 `route` 折合 148 字节。7456 条 = 1.1MB，所以文件压到 239KB 仍然报
-  `ERR_INVALID_CONFIG: option_error: profile is too large`（两轮真机实测）。
-- `修正` 手机端能塞下的路由上限约 **1712 条（98.56%）**，比服务端 push 的 `/20`
-  （1979 条 / 98.87%）还少。结论：手机别把路由写进配置，用 2.8KB 标准版走 push
-  （`MAX_PUSH_SIZE` 768KB，不受该限制）。README 已按源码里的计费规则重写对照表。
-- `变更` `--max-kb` 量的是 ovpn3 计费而不是文件字节。按 250KB 生成的手机备用版
-  只有 **73KB 文件 / 1671 条 / 98.51%**（`route-nopull`，握手只 1 条 PUSH_REPLY），
-  netns 实测 1677 条路由、ping 隧道口 0% 丢包。适合弱网下 push 反复超时的兜底。
+- `修正` 计费模型少算了「指令名本身也是一个参数」：一条 `route` 实际记 **168 字节**
+  （整行 40 + `OPT_OVERHEAD` 64 + 4 个 token×16），不是 148。7456 条 = 1267KB。
+- `修正` 因此 `--max-kb` 生成的 73KB / 1671 条备用版**仍然导入失败**
+  （OpenVPN Connect 桌面版真机报同一个 `profile is too large`）——它按 148 字节估算，
+  实际计费 287KB 已超 262144。`--max-kb` 现在按整份文本精确核算，并留 1KB 余量。
+- `修正` OpenVPN Connect 能容纳的路由上限是 **约 1509 条（98.3%）**，比服务端 push 的
+  `/20`（1979 条 / 98.87%）还少。结论：Connect（含 Windows 桌面版）别把路由写进配置，
+  用 2.8KB 标准版走 push。要更高覆盖率就提高服务端精度：`ROUTE_MAX_PREFIX=22`
+  → 4489 条 / 99.797%，推送 689KB，仍在 `MAX_PUSH_SIZE` 768KB 内；`/23` 就超了。
+- `变更` `--max-kb=256` 重新生成 `shared-phone.ovpn`：65KB / 1479 条 / 98.24%，
+  计费 255.5KB，可正常导入（仅在 push 反复超时时作兜底，精度不如 `/20`）。
 - `提示` `shared --nopass` 生成「导入即连」的免密版本：文件本身就是通行证，
   谁拿到都能连；泄露后只能 `revoke shared` 让全部设备一起作废。
 
