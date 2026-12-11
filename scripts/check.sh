@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# 改完代码跑一下：shell 语法 + Python 语法 + 关键配置项还在不在
+#
+#   bash scripts/check.sh
+#
+set -uo pipefail
+cd "$(dirname "$0")/.." || exit 1
+
+fail=0
+ok()   { printf '  \033[32m✓\033[0m %s\n' "$1"; }
+bad()  { printf '  \033[31m✗\033[0m %s\n' "$1"; fail=1; }
+
+echo "shell 语法"
+for f in install.sh openvpn-ce.sh install-panel.sh scripts/check.sh; do
+  [[ -f "$f" ]] || { bad "$f 不存在"; continue; }
+  if bash -n "$f" 2>/dev/null; then ok "$f"; else bad "$f"; bash -n "$f"; fi
+done
+
+echo "python 语法"
+if python3 -m py_compile openvpn-panel.py 2>/dev/null; then
+  ok "openvpn-panel.py"
+else
+  bad "openvpn-panel.py"
+  python3 -m py_compile openvpn-panel.py
+fi
+
+echo "关键配置项"
+# 这些是踩过坑的地方，被误删会静默失效，所以卡一道
+check_grep() {
+  local pattern="$1" file="$2" desc="$3"
+  if grep -q "$pattern" "$file" 2>/dev/null; then ok "$desc"; else bad "$desc（$file 里找不到 $pattern）"; fi
+}
+check_grep 'auth-user-pass-verify'        openvpn-ce.sh   "服务端认证脚本已挂上"
+check_grep 'auth-user-pass-optional'      openvpn-ce.sh   "免密名单需要 optional"
+check_grep 'status .*openvpn-status.log'  openvpn-ce.sh   "status 文件（面板在线连接依赖）"
+check_grep 'push "route'                  openvpn-ce.sh   "路由走服务端 push"
+check_grep 'os.chown'                     openvpn-ce.sh   "认证脚本降权后仍能写用户表"
+check_grep 'HEADER,CLIENT_LIST\|CLIENT_LIST,' openvpn-panel.py "状态解析兼容 2/3 版格式"
+
+echo
+if [[ $fail -eq 0 ]]; then
+  echo "全部通过"
+else
+  echo "有失败项，先修再提交"
+fi
+exit $fail

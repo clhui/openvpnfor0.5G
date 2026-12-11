@@ -2,10 +2,13 @@
 #
 # OpenVPN Access Server 部署 / 版本切换脚本（修复版）
 #
+# 这是 Access Server 路线：有官方 Web 后台，免费版限 2 个并发连接。
+# 需要更多连接数 / 国内外分流 / 自带管理面板，请用社区版 openvpn-ce.sh。
+#
 # 用法:
-#   sudo bash deploy-openvpn-as.sh              # 安装/切换到默认版本 3.2.1
-#   sudo bash deploy-openvpn-as.sh 2.13.1       # 指定版本
-#   sudo bash deploy-openvpn-as.sh 2.13.1 -y    # 跳过确认
+#   sudo bash install.sh              # 安装/切换到默认版本 3.2.1
+#   sudo bash install.sh 2.13.1       # 指定版本
+#   sudo bash install.sh 2.13.1 -y    # 跳过确认
 #
 # 环境变量:
 #   SWAP_SIZE_MB=2048   自定义 swap 大小（默认 1024）
@@ -38,7 +41,7 @@ die()  { printf '❌ %s\n' "$*" >&2; exit 1; }
 
 usage() {
   cat <<'USAGE'
-用法: sudo bash deploy-openvpn-as.sh [版本号] [-y|--yes] [-f|--force] [--firewall] [-h|--help]
+用法: sudo bash install.sh [版本号] [-y|--yes] [-f|--force] [--firewall] [-h|--help]
 
   版本号        目标 Access Server 版本，默认 3.2.1，形如 2.13.1
   -y, --yes     跳过交互确认
@@ -58,7 +61,9 @@ USAGE
 # ---------------------------------------------------------------------------
 require_root() {
   if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
-    die "需要使用 root 运行（请使用 sudo）"
+    # 有些精简系统（容器镜像 / 部分 VPS 模板）没装 sudo，
+    # 提示里同时给出 su - 这条退路，别让人卡在 command not found 上
+    die "需要使用 root 运行（已是 root 直接跑，否则用 su - 或 sudo）"
   fi
 }
 
@@ -687,8 +692,10 @@ show_result() {
 # 主流程
 # ---------------------------------------------------------------------------
 main() {
-  require_root
+  # 先解析参数：-h 应该在任何权限检查之前就能用，
+  # 否则非 root 用户连帮助都看不到，只会看到「需要 root」
   parse_args "$@"
+  require_root
   setup_logging
 
   log "目标版本: ${TARGET_AS_VERSION}"
