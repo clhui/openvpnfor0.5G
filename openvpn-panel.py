@@ -533,6 +533,11 @@ def embed_client_password(cfg, name, password):
     return _run_ce(cfg, ["embed", name, password], timeout=120)
 
 
+def embed_from_store(cfg, name):
+    """用已设过的密码生成免登录配置（不需要再输一遍）"""
+    return _run_ce(cfg, ["embed", name], timeout=120)
+
+
 def clear_embedded_password(cfg, name):
     return _run_ce(cfg, ["embed-off", name], timeout=120)
 
@@ -1336,19 +1341,6 @@ def card_clients(cfg, clients):
                 '<summary style="cursor:pointer;font-size:12px;color:#6b7280">'
                 '认证 / 密码 / 续期</summary>'
                 '%s'
-                '<form method=post action="/clients/embed" class="row" '
-                'style="margin-top:8px">'
-                '<input type=hidden name=name value="%s">'
-                '<input type=password name=password placeholder="要写进配置的密码" '
-                'style="flex:1;min-width:120px">'
-                '<button class="primary" name="download" value="1">写入并下载</button>'
-                '<button>只写入</button>'
-                '<button name="action" value="clear">移除</button>'
-                '</form>'
-                '<div class="hint" style="margin:4px 0 0">'
-                '写进配置后这个文件本身就能连，不再弹登录框；密码仍由服务端校验，'
-                '改密码旧文件立即失效。'
-                '「写入并下载」会直接给你免登录版的 .ovpn。</div>'
                 '<form method=post action="/clients/passwd" class="row" '
                 'style="margin-top:8px">'
                 '<input type=hidden name=name value="%s">'
@@ -1364,15 +1356,17 @@ def card_clients(cfg, clients):
                 'style="width:88px" title="新的有效期（天）">'
                 '<button>续期</button>'
                 '<span class="hint" style="margin:0">重新签发，旧配置失效</span>'
-                '</form></details>' % (np_form, name, name, name))
+                '</form></details>' % (np_form, name, name))
 
             confirm = html.escape("吊销 %s 后该配置立即失效，确定？" % c["name"],
                                   quote=True)
             trs.append(
                 '<tr><td><b>%s</b><div class=hint style="margin:2px 0 0">%d B</div></td>'
                 '<td>%s</td><td>%s</td>'
-                '<td class=act style="width:240px">'
+                '<td class=act style="width:300px">'
                 '<a class="btn" href="/download/%s">下载</a> '
+                '<a class="btn" href="/download-embed/%s" '
+                'title="凭据写进配置，导入后直接连">下载免登录</a> '
                 '<form method=post action="/download-token" style=display:inline>'
                 '<input type=hidden name=name value="%s">'
                 '<button>链接</button></form> '
@@ -1380,7 +1374,7 @@ def card_clients(cfg, clients):
                 'onsubmit="return confirm(&quot;%s&quot;)">'
                 '<input type=hidden name=name value="%s">'
                 '<button class="danger">吊销</button></form>%s</td></tr>'
-                % (name, c["size"], exp, pw, q, name, confirm, name, detail))
+                % (name, c["size"], exp, pw, q, q, name, confirm, name, detail))
 
         table = ("<table><tr><th>客户端</th><th>到期</th><th>认证</th><th></th></tr>"
                  "%s</table>" % "".join(trs))
@@ -1989,6 +1983,30 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/login":
             self.send_html(login_page(need_totp=bool(cfg.get("totp_secret"))))
+            return
+
+        # 免登录版配置：先确保凭据写进 .ovpn，再走一次性链接直接下载
+        if path.startswith("/download-embed/"):
+            if not self.authed():
+                self.redirect("/login")
+                return
+            name = urllib.parse.unquote(path[len("/download-embed/"):])
+            if not CLIENT_NAME_RE.match(name):
+                self.send_html(page("错误", '<div class="msg err">名称不合法</div>'), 400)
+                return
+            ok, out = embed_from_store(cfg, name)
+            audit(cfg, self.client_ip(), "download-embed", "%s -> %s"
+                  % (name, "ok" if ok else out[-80:]))
+            if not ok:
+                tip = html.escape(out[-300:])
+                self.send_html(page("无法生成免登录配置",
+                                    '<div class="msg err">%s</div>'
+                                    '<div class="hint">免登录配置需要用到密码本身。'
+                                    '先在「认证 / 密码 / 续期」里给它设一个密码，'
+                                    '再点下载免登录。</div>' % tip), 400)
+                return
+            token = issue_token(name)
+            self.redirect("/d/%s" % token)
             return
 
         # 一次性下载链接：令牌本身就是凭证，不需要登录

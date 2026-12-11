@@ -109,6 +109,8 @@ USERS_FILE="/etc/openvpn/ce-users.conf"
 # 免密客户端名单：一行一个证书 CN。列在这里的客户端不需要用户名密码，
 # 只凭证书就能连（证书本身仍会校验，不是「谁都能连」）
 NOPASS_FILE="/etc/openvpn/ce-nopass.conf"
+# 明文密码库，只给「生成免登录配置」用；服务端校验永远走 ce-users.conf 的哈希
+SECRETS_FILE="/etc/openvpn/ce-secrets.conf"
 
 # ---------------------------------------------------------------------------
 log()  { printf '%s\n' "$*"; }
@@ -124,7 +126,8 @@ usage() {
   openvpn-ce.sh renew <名称> [天数]  续期：重新签发证书并重新导出配置
   openvpn-ce.sh passwd <名称> <密码>  设置客户端连接密码
   openvpn-ce.sh passwd-del <名称>   清除客户端连接密码
-  openvpn-ce.sh embed <名称> <密码> 把凭据写进配置：文件即登录，不再弹窗
+  openvpn-ce.sh embed <名称> [密码] 把凭据写进配置：文件即登录，不再弹窗
+                                   （省略密码就用已设过的那个）
   openvpn-ce.sh embed-off <名称>    从配置里移除凭据，恢复弹窗输入
   openvpn-ce.sh nopass <名称>       设为免密：服务端按证书放行，完全不要密码
   openvpn-ce.sh nopass-del <名称>   取消免密，恢复要求密码
@@ -321,6 +324,9 @@ import sys
 
 USERS_FILE = "/etc/openvpn/ce-users.conf"
 NOPASS_FILE = "/etc/openvpn/ce-nopass.conf"
+# 明文密码库：只给「生成免登录配置」用（服务端校验永远走哈希）。
+# 0600 root，OpenVPN 以 nobody 运行时读不到也不需要读。
+SECRETS_FILE = "/etc/openvpn/ce-secrets.conf"
 ITERATIONS = 200000
 
 
@@ -359,6 +365,34 @@ def save_users(users):
         except OSError:
             pass
     os.replace(tmp, USERS_FILE)
+
+
+def load_secrets():
+    """读明文密码库，返回 {名称: 明文}"""
+    out = {}
+    try:
+        with open(SECRETS_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.rstrip("\n")
+                if not line or line.startswith("#"):
+                    continue
+                name, sep, secret = line.partition(":")
+                if sep and name.strip():
+                    out[name.strip()] = secret
+    except OSError:
+        pass
+    return out
+
+
+def save_secrets(data):
+    tmp = SECRETS_FILE + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("# 由 openvpn-ce 管理，格式：用户名:明文密码（仅 root 可读）\n")
+        for name in sorted(data):
+            f.write("%s:%s\n" % (name, data[name]))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, SECRETS_FILE)
 
 
 def load_nopass():
@@ -484,6 +518,9 @@ def main():
         users = load_users()
         users[args[1]] = make_hash(args[2])
         save_users(users)
+        secrets_map = load_secrets()
+        secrets_map[args[1]] = args[2]
+        save_secrets(secrets_map)
         print("OK")
         return 0
     if cmd == "del":
@@ -493,7 +530,20 @@ def main():
         users = load_users()
         users.pop(args[1], None)
         save_users(users)
+        secrets_map = load_secrets()
+        if args[1] in secrets_map:
+            secrets_map.pop(args[1], None)
+            save_secrets(secrets_map)
         print("OK")
+        return 0
+    if cmd == "get":
+        if len(args) < 2:
+            print("用法: get <用户名>", file=sys.stderr)
+            return 2
+        val = load_secrets().get(args[1])
+        if val is None:
+            return 1
+        print(val)
         return 0
     if cmd == "list":
         for name in sorted(load_users()):
@@ -544,6 +594,14 @@ PYEOF
   fi
   chgrp "$(vpn_group_name)" "$NOPASS_FILE" 2>/dev/null || true
   chmod 640 "$NOPASS_FILE"
+
+  # 明文密码库：只用于生成免登录配置。0600 root，刻意不让 nogroup 读——
+  # OpenVPN 校验密码只用哈希（ce-users.conf），不需要这份
+  if [[ ! -f "$SECRETS_FILE" ]]; then
+    printf '# 由 openvpn-ce 管理，格式：用户名:明文密码（仅 root 可读）\n' > "$SECRETS_FILE"
+  fi
+  chown root:root "$SECRETS_FILE" 2>/dev/null || true
+  chmod 600 "$SECRETS_FILE"
 
   log "✅ 认证脚本就绪: ${AUTH_SCRIPT}"
 }
@@ -1084,15 +1142,23 @@ clear_client_password() {
 # 和「免密」的区别：免密是服务端按证书 CN 放行、完全不看密码；
 # 这里是凭据照常校验，只是预先写进 .ovpn。改密码后旧文件立刻失效。
 embed_client_password() {
-  local name="$1" pass="$2"
+  local name="$1" pass="${2-}"
   local pki="${EASYRSA_DIR}/pki"
   command -v python3 >/dev/null 2>&1 || die "需要 python3 才能设置密码"
   [[ -f "${pki}/issued/${name}.crt" ]] || die "没有这个客户端: ${name}（可能已被吊销）"
-  [[ -n "$pass" ]] || die "密码不能为空"
-  [[ ${#pass} -ge 6 ]] || die "密码至少 6 位"
-
   [[ -f "$AUTH_SCRIPT" ]] || write_auth_script
-  python3 "$AUTH_SCRIPT" set "$name" "$pass" >/dev/null || die "写入密码失败"
+
+  if [[ -n "$pass" ]]; then
+    [[ ${#pass} -ge 6 ]] || die "密码至少 6 位"
+    python3 "$AUTH_SCRIPT" set "$name" "$pass" >/dev/null || die "写入密码失败"
+  else
+    # 没给密码：用已经设过的那个（明文库里有），这样「设置密码」和
+    # 「下载免登录配置」可以是两个独立动作
+    pass=$(python3 "$AUTH_SCRIPT" get "$name" 2>/dev/null) || pass=""
+    if [[ -z "$pass" ]]; then
+      die "客户端 ${name} 还没设过密码。先执行: $0 passwd ${name} <密码>"
+    fi
+  fi
   # 免密和「写死凭据」互斥，同一客户端只留一种
   python3 "$AUTH_SCRIPT" nopass-del "$name" >/dev/null 2>&1 || true
 
@@ -1428,8 +1494,8 @@ main() {
                  set_client_password "$1" "$2" ;;
     passwd-del)  load_state; [[ $# -ge 1 ]] || die "用法: passwd-del <名称>"
                  clear_client_password "$1" ;;
-    embed)       load_state; [[ $# -ge 2 ]] || die "用法: embed <名称> <密码>"
-                 embed_client_password "$1" "$2" ;;
+    embed)       load_state; [[ $# -ge 1 ]] || die "用法: embed <名称> [密码]"
+                 embed_client_password "$1" "${2-}" ;;
     embed-off)   load_state; [[ $# -ge 1 ]] || die "用法: embed-off <名称>"
                  clear_embedded_password "$1" ;;
     nopass)      load_state; [[ $# -ge 1 ]] || die "用法: nopass <名称>"
