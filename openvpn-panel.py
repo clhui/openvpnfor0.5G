@@ -1353,11 +1353,14 @@ button:hover,.btn:hover{border-color:#c9ced6;background:#fafbfc}
 .subcard{margin-top:14px;padding:12px 14px;border:1px solid var(--line);
 border-radius:8px;background:#fafbfc}
 .subhead{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;
-margin-bottom:6px}
+margin-bottom:6px;flex-wrap:wrap}
 .subdiv{height:1px;background:var(--line);margin:12px 0}
 .check{display:inline-flex;align-items:center;gap:6px;font-size:13px;
 color:var(--muted);white-space:nowrap;cursor:pointer;user-select:none}
 .check input{margin:0}
+.rolegrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.rolegrid button{width:100%}
+@media(max-width:620px){.rolegrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;
 background:#f1f3f5;padding:1px 4px;border-radius:4px}
 .msg{padding:10px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}
@@ -1904,6 +1907,72 @@ CAT_MODES = [("follow", "跟随基础"), ("direct", "强制直连"), ("vpn", "�
 # 单条分类路由最多放到 /16：再宽就是整个运营商/云厂商的地址池，
 # 「强制走 VPN」时会把无关流量一起拖进隧道。
 CAT_MAX_PREFIX = 16
+# ---------------------------------------------------------------------------
+# 工作场景（职业包）
+# 切换场景 = 把「这类工作里国内必须直连的站」解析成网段，补一条 net_gateway。
+# 海外站默认就走 VPN，列出来只为兜底（万一某个 IP 被国内清单误收录）。
+# 顺序按国内实际需求强度排：跨境电商是刚需里的刚需（断网=生意停摆）。
+# ---------------------------------------------------------------------------
+ROLE_SPECS = [
+    ("ecom", "跨境电商 / 外贸", "店铺后台走 VPN，国内 ERP、物流、单一窗口直连",
+     "1688.com cainiao.com www.sf-express.com yanwen.com yunexpress.com 4px.com "
+     "dianxiaomi.com mabangerp.com eccang.com tongtool.com www.singlewindow.cn "
+     "www.chinaport.gov.cn pingpongx.com lianlianpay.com jinritemai.com yangkeduo.com "
+     "aliyun.com qcloud.com",
+     "amazon.com sellercentral.amazon.com shopify.com tiktok.com facebook.com "
+     "business.facebook.com ads.google.com paypal.com wise.com etsy.com ebay.com "
+     "aliexpress.com ups.com fedex.com"),
+    ("dev", "软件研发", "GitHub / npm / Docker 走 VPN，Gitee、云控制台直连",
+     "gitee.com csdn.net juejin.cn oschina.net cnblogs.com segmentfault.com "
+     "infoq.cn 51cto.com coding.net tapd.cn atomgit.com gitcode.com "
+     "aliyun.com cloud.tencent.com huaweicloud.com volcengine.com",
+     "github.com gitlab.com stackoverflow.com npmjs.com pypi.org hub.docker.com "
+     "developer.mozilla.org huggingface.co openai.com anthropic.com vercel.com "
+     "supabase.com go.dev rust-lang.org"),
+    ("ai", "AI / 独立开发", "海外模型 API 走 VPN，国内大模型平台与控制台直连",
+     "bigmodel.cn moonshot.cn deepseek.com minimaxi.com baichuan-ai.com "
+     "modelscope.cn siliconflow.cn aliyun.com volcengine.com cloud.tencent.com "
+     "huaweicloud.com",
+     "openai.com chatgpt.com anthropic.com claude.ai huggingface.co "
+     "colab.research.google.com kaggle.com replicate.com together.ai groq.com "
+     "cursor.com v0.dev vercel.com supabase.com midjourney.com"),
+    ("acad", "学术科研", "Google Scholar / arXiv 走 VPN，知网、基金委、CARSI 直连",
+     "cnki.net wanfangdata.com.cn cqvip.com sciencenet.cn www.nsfc.gov.cn "
+     "ncpssd.org carsi.edu.cn chsi.com.cn",
+     "scholar.google.com arxiv.org ieeexplore.ieee.org dl.acm.org "
+     "link.springer.com sciencedirect.com nature.com science.org "
+     "pubmed.ncbi.nlm.nih.gov webofscience.com jstor.org researchgate.net "
+     "overleaf.com zotero.org semanticscholar.org biorxiv.org ssrn.com"),
+    ("fin", "金融投资", "海外行情与监管披露走 VPN，行情软件、交易所、网银直连",
+     "eastmoney.com 10jqka.com.cn xueqiu.com www.sse.com.cn szse.cn www.chinaclear.cn "
+     "www.csrc.gov.cn www.pbc.gov.cn icbc.com.cn ccb.com www.abchina.com www.boc.cn",
+     "bloomberg.com tradingview.com finance.yahoo.com marketwatch.com cnbc.com "
+     "investing.com reuters.com wsj.com ft.com sec.gov nasdaq.com cmegroup.com "
+     "futunn.com tigerbrokers.com"),
+    ("design", "设计创意", "Behance / Figma 走 VPN，站酷、花瓣、国内素材站直连",
+     "zcool.com.cn huaban.com ui.cn www.gtn9.com ibaotu.com 58pic.com nipic.com "
+     "vcg.com gaoding.com canva.cn iconfont.cn js.design mastergo.com",
+     "behance.net dribbble.com pinterest.com figma.com adobe.com unsplash.com "
+     "pexels.com freepik.com envato.com midjourney.com fontawesome.com"),
+    ("film", "影视 / 视频创作", "YouTube / 素材库走 VPN，B站创作中心、国内素材盘直连",
+     "bilibili.com member.bilibili.com creator.douyin.com capcut.cn "
+     "xinpianchang.com vjshi.com 699pic.com aliyundrive.com pan.baidu.com "
+     "v.qq.com iqiyi.com youku.com mgtv.com",
+     "youtube.com vimeo.com adobe.com frame.io storyblocks.com artgrid.io "
+     "musicbed.com epidemicsound.com soundstripe.com pixabay.com mixkit.co "
+     "motionarray.com"),
+    ("office", "通用办公 / 协作", "Slack / Notion / Zoom 走 VPN，飞书、企微、金山文档直连",
+     "feishu.cn dingtalk.com wework.qq.com yuque.com docs.qq.com kdocs.cn "
+     "shimo.im meeting.tencent.com weiyun.com",
+     "slack.com notion.so zoom.us teams.microsoft.com atlassian.com asana.com "
+     "trello.com monday.com airtable.com miro.com dropbox.com box.com"),
+]
+ROLE_IDS = [r[0] for r in ROLE_SPECS]
+ROLE_NAME = {r[0]: r[1] for r in ROLE_SPECS}
+ROLE_DESC = {r[0]: r[2] for r in ROLE_SPECS}
+ROLE_DOMAINS = {r[0]: {"direct": r[3].split(), "vpn": r[4].split()} for r in ROLE_SPECS}
+# 「走 VPN」方向必须比基础的 /21 更具体，否则最长前缀匹配时盖不住直连大段
+ROLE_VPN_PREFIX = 24
 _DNS_DEAD = {}          # 问不通的解析器先拉黑 10 分钟，别让每个域名都去等超时
 
 
@@ -1987,7 +2056,8 @@ def narrowest(nets, addr):
 
 
 def load_cats(cfg):
-    data = {"cidrs": {}, "resolved_at": {}, "global": {}, "clients": {}, "errors": {}}
+    data = {"cidrs": {}, "resolved_at": {}, "global": {}, "clients": {}, "errors": {},
+            "roles": {}}
     try:
         with open(cfg["cats_file"], "r", encoding="utf-8") as f:
             raw = json.load(f)
@@ -1999,6 +2069,12 @@ def load_cats(cfg):
     for cid in CAT_IDS:
         if data["global"].get(cid) not in ("follow", "direct", "vpn"):
             data["global"][cid] = "follow"
+    roles = data["roles"]
+    if roles.get("active") not in (None, "") and roles.get("active") not in ROLE_IDS:
+        roles["active"] = ""
+    roles.setdefault("active", "")
+    if not isinstance(roles.get("cache"), dict):
+        roles["cache"] = {}
     return data
 
 
@@ -2053,6 +2129,60 @@ def resolve_cats(cfg, data, only=None):
         data["errors"][cid] = {"failed": failed, "unknown": unknown}
 
 
+def resolve_role(cfg, data, rid):
+    """解析一个工作场景的域名。
+    direct 方向只留国内段（识别不了的海外 IP 跳过）；
+    vpn 方向按 /24 归一，保证比基础的 /21 更具体、能用最长前缀盖回去。"""
+    spec = ROLE_DOMAINS.get(rid)
+    if not spec:
+        return
+    cn = cidr_list(cfg["cn_cidr_file"])
+    apn = cidr_list(cfg["cn_apnic_file"])
+    now = int(time.time())
+    failed, unknown = [], 0
+
+    def worker(job):
+        domain, mode = job
+        ips = dns_a(domain) or sys_ips(domain)
+        if not ips:
+            return domain, mode, set(), True, 0
+        got, unk = set(), 0
+        for ip in ips:
+            try:
+                a = ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            n = narrowest(cn, a) or narrowest(apn, a)
+            if mode == "direct":
+                if n is None:
+                    unk += 1          # 解析到海外节点，不算国内站，跳过
+                    continue
+                if n.prefixlen < CAT_MAX_PREFIX:
+                    n = ipaddress.ip_network("%s/%d" % (ip, CAT_MAX_PREFIX), strict=False)
+                got.add(n)
+            else:
+                got.add(ipaddress.ip_network("%s/%d" % (ip, ROLE_VPN_PREFIX), strict=False))
+                if n is None:
+                    unk += 1
+        return domain, mode, got, False, unk
+
+    jobs = ([(d, "direct") for d in spec["direct"]]
+            + [(d, "vpn") for d in spec["vpn"]])
+    direct, vpn = set(), set()
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        for domain, mode, got, bad, unk in ex.map(worker, jobs):
+            (direct if mode == "direct" else vpn).update(got)
+            unknown += unk
+            if bad:
+                failed.append(domain)
+    data["roles"].setdefault("cache", {})[rid] = {
+        "direct": [str(n) for n in ipaddress.collapse_addresses(direct)],
+        "vpn": [str(n) for n in ipaddress.collapse_addresses(vpn)],
+        "resolved_at": now,
+        "errors": {"failed": failed, "unknown": unknown},
+    }
+
+
 def base_nets(cfg):
     """当前「网段分类」实际会下发的国内直连网段"""
     if read_split_mode(cfg) != "china-direct":
@@ -2082,6 +2212,35 @@ def cat_push_lines(cfg, modes, data):
     return list(dict.fromkeys(lines))
 
 
+def role_push_lines(cfg, data, rid=None):
+    """当前工作场景要补的 route 行（对所有客户端生效）。
+    direct：只补基础没有的更具体网段；vpn：只纠正落在基础直连段里的那几个 /24。"""
+    roles = data.get("roles") or {}
+    rid = rid if rid is not None else (roles.get("active") or "")
+    cache = (roles.get("cache") or {}).get(rid) or {}
+    if not rid or not cache:
+        return []
+    bases = base_nets(cfg)
+    lines = []
+    for s in cache.get("direct") or []:
+        try:
+            n = ipaddress.ip_network(s)
+        except ValueError:
+            continue
+        if any(n.subnet_of(b) for b in bases):
+            continue              # 基础已经直连
+        lines.append('push "route %s %s net_gateway"' % (n.network_address, n.netmask))
+    for s in cache.get("vpn") or []:
+        try:
+            n = ipaddress.ip_network(s)
+        except ValueError:
+            continue
+        if not any(n.subnet_of(b) for b in bases):
+            continue              # 不在直连段里，本来就走 VPN
+        lines.append('push "route %s %s vpn_gateway"' % (n.network_address, n.netmask))
+    return list(dict.fromkeys(lines))
+
+
 def ccd_names(cfg):
     """需要生成 ccd 的 CN 列表：所有客户端 + 共享配置（如果有）"""
     names = [c["name"] for c in list_clients(cfg)]
@@ -2106,16 +2265,17 @@ def ccd_ready(cfg):
 def sync_ccd(cfg, names=None):
     """按当前分类设置重写 client-config-dir；返回写入的文件数"""
     data = load_cats(cfg)
+    shared = role_push_lines(cfg, data)      # 工作场景对所有客户端生效
     d = cfg["ccd_dir"]
     os.makedirs(d, exist_ok=True)
     n = 0
     for name in (names or ccd_names(cfg)):
         modes = data["clients"].get(name) or data["global"]
-        lines = cat_push_lines(cfg, modes, data)
+        lines = cat_push_lines(cfg, modes, data) + shared
         path = os.path.join(d, name)
         if lines:
             with open(path, "w", encoding="utf-8") as f:
-                f.write("# 由面板按「业务分类」生成，%d 条\n" % len(lines))
+                f.write("# 由面板按「业务分类 / 工作场景」生成，%d 条\n" % len(lines))
                 f.write("\n".join(lines) + "\n")
             n += 1
         elif os.path.exists(path):
@@ -2126,6 +2286,117 @@ def sync_ccd(cfg, names=None):
 def cat_state_label(modes):
     on = [CAT_NAME[c] for c in CAT_IDS if modes.get(c) in ("direct", "vpn")]
     return "、".join(on) if on else "跟随全局"
+
+
+def role_stats(cfg, data, rid):
+    """场景效果：解析出多少网段、基础已覆盖多少、真正需要补多少"""
+    cache = ((data.get("roles") or {}).get("cache") or {}).get(rid) or {}
+    bases = base_nets(cfg)
+    out = {"nets": 0, "covered": 0, "need": [], "vpn": 0, "vpn_fix": []}
+    for s in cache.get("direct") or []:
+        try:
+            n = ipaddress.ip_network(s)
+        except ValueError:
+            continue
+        out["nets"] += 1
+        if any(n.subnet_of(b) for b in bases):
+            out["covered"] += 1
+        else:
+            out["need"].append(s)
+    for s in cache.get("vpn") or []:
+        try:
+            n = ipaddress.ip_network(s)
+        except ValueError:
+            continue
+        out["vpn"] += 1
+        if any(n.subnet_of(b) for b in bases):
+            out["vpn_fix"].append(s)
+    return out
+
+
+def card_roles(cfg):
+    data = load_cats(cfg)
+    roles = data.get("roles") or {}
+    active = roles.get("active") or ""
+    cache = (roles.get("cache") or {}).get(active) or {}
+    btns = ""
+    for rid, name, desc, _d, _v in ROLE_SPECS:
+        btns += ('<button%s name="role" value="%s" title="%s">%s</button>'
+                 % (' class="primary"' if rid == active else "",
+                    rid, html.escape(desc), html.escape(name)))
+
+    if not active:
+        detail = ('<div class="hint" style="margin:12px 0 0">'
+                  '未启用。选一个场景，面板会把它对应的国内域名解析成网段，作为'
+                  '<b>强制直连</b>补进客户端配置（只补基础没有的更细段），'
+                  '海外域名保持默认走 VPN。切换后重连生效，不用重新下载 .ovpn。</div>')
+    else:
+        st = role_stats(cfg, data, active)
+        at = cache.get("resolved_at")
+        when = time.strftime("%m-%d %H:%M", time.localtime(at)) if at else "未解析"
+        err = cache.get("errors") or {}
+        extra = ""
+        if err.get("failed"):
+            extra += ' <span class="tag off">%d 个域名解析失败</span>' % len(err["failed"])
+        if err.get("unknown"):
+            extra += ' <span class="tag">跳过 %d 个海外 IP</span>' % err["unknown"]
+        if st["need"]:
+            result = ('<div class="msg warn" style="margin:10px 0 0">'
+                      '有 <b>%d 条</b>网段不在当前基础里（%s），已补成强制直连。'
+                      '重连后生效。</div>'
+                      % (len(st["need"]), html.escape("、".join(st["need"][:3])
+                                                      + ("…" if len(st["need"]) > 3 else ""))))
+        else:
+            result = ('<div class="msg ok" style="margin:10px 0 0">'
+                      '当前精度下，这个场景的国内站<b>已经全部直连</b>，'
+                      '不需要额外下发——只有把精度调粗（比如 /16）时，这里才会补差集。'
+                      '</div>')
+        net_block = ""
+        if st["need"]:
+            net_block = ('<details style="margin-top:8px">'
+                         '<summary style="cursor:pointer;font-size:13px">'
+                         '查看 %d 条额外下发的网段</summary>'
+                         '<pre class="mono" style="max-height:200px">%s</pre></details>'
+                         % (len(st["need"]), html.escape("\n".join(st["need"]))))
+        warn = ""
+        if not ccd_ready(cfg):
+            warn = ('<div class="msg warn" style="margin:10px 0 0">服务端还没启用 '
+                    '<code>client-config-dir</code>，场景路由暂时不会下发；'
+                    '第一次应用时会自动补上并重启一次服务端。</div>')
+        detail = ('<div class="subdiv"></div>'
+                  '<div class="subhead" style="justify-content:space-between">'
+                  '<span>%s <span class="tag">当前场景</span></span>'
+                  '<form method=post action="/roles/apply" style="margin:0">'
+                  '<button name="role" value="" style="padding:3px 9px;font-size:12px">'
+                  '关闭场景</button></form></div>'
+                  '<div class="hint" style="margin:0 0 8px">%s</div>'
+                  '<div class="row"><span class="hint" style="margin:0">'
+                  '本场景 %d 个国内站 → 解析出 %d 条网段，基础已覆盖 %d 条，'
+                  '需额外补 %d 条 · 走 VPN 纠正 %d 条 · %s 解析%s</span></div>'
+                  '%s%s%s'
+                  '<form method=post action="/roles/resolve" style="margin-top:10px">'
+                  '<button>重新解析当前场景</button>'
+                  '<span class="hint" style="margin:0 0 0 8px">'
+                  '域名 IP 会变，建议每周点一次</span></form>'
+                  % (html.escape(ROLE_NAME[active]), html.escape(ROLE_DESC[active]),
+                     len(ROLE_DOMAINS[active]["direct"]), st["nets"], st["covered"],
+                     len(st["need"]), len(st["vpn_fix"]), when, extra,
+                     result, net_block, warn))
+    return f"""
+<div class="card">
+  <h2>工作场景 <span class="tag">一键切换，当前在做什么</span></h2>
+  <div class="hint" style="margin:-6px 0 12px">
+    「网段分类」管国内大段整体直连到什么粗细；这里按<b>你现在做的事</b>，
+    把一批国内专业站补成直连。跨境电商的 ERP/物流/单一窗口、学术的知网/基金委、
+    设计的站酷/花瓣，走 VPN 容易被风控、证书握手失败或上传卡住。
+    <b>基础精度越粗，这里补的差集越有用。</b>
+  </div>
+  <form method=post action="/roles/apply">
+    <div class="rolegrid">{btns}</div>
+  </form>
+  {detail}
+</div>
+"""
 
 
 def card_cats(cfg):
@@ -2667,6 +2938,7 @@ def dashboard(cfg, msg="", err="", warn="", probe=""):
             + card_services(cfg)
             + card_mode(cfg)
             + card_precision(cfg)
+            + card_roles(cfg)
             + card_cats(cfg)
             + card_limits(cfg, online)
             + card_routes(cfg, probe)
@@ -3393,6 +3665,65 @@ class Handler(BaseHTTPRequestHandler):
                          "OpenVPN Connect 会握手失败，桌面 C 客户端不受影响" % stat["kb"])
             self.go("msg", "分流精度已改为 %s，规则已重新下发，"
                            "客户端不用重新下载配置%s" % (label, extra))
+            return
+
+        if path == "/roles/apply":
+            rid = form.get("role", "").strip()
+            data = load_cats(cfg)
+            if rid and rid not in ROLE_IDS:
+                self.go("err", "未知的工作场景")
+                return
+            data["roles"]["active"] = rid
+            if rid:
+                cache = (data["roles"].get("cache") or {}).get(rid) or {}
+                if (not cache.get("resolved_at")
+                        or time.time() - cache["resolved_at"] > 86400):
+                    resolve_role(cfg, data, rid)
+            save_cats(cfg, data)
+            need_restart = bool(rid) and not ccd_ready(cfg)
+            n = sync_ccd(cfg)
+            audit(cfg, ip, "roles-apply", rid or "off")
+            if need_restart:
+                aok, aout = apply_split_routes(cfg)
+                if not aok:
+                    self.go("err", "场景已保存，但下发失败: " + aout)
+                    return
+                self.go("msg", "已切换到「%s」，并首次启用 client-config-dir 重新下发"
+                               "（现有连接会断一次），客户端不用重新下载配置"
+                        % ROLE_NAME[rid])
+                return
+            if rid:
+                st = role_stats(cfg, data, rid)
+                if st["need"]:
+                    self.go("msg", "已切换到「%s」：额外补 %d 条直连、走 VPN 纠正 %d 条，"
+                                   "已写入 %d 个客户端配置，重连后生效"
+                            % (ROLE_NAME[rid], len(st["need"]),
+                               len(st["vpn_fix"]), n))
+                else:
+                    self.go("msg", "已切换到「%s」：当前精度下这个场景的国内站已全部直连，"
+                                   "无需额外路由%s"
+                            % (ROLE_NAME[rid],
+                               "；已写入 %d 个客户端配置" % n if n else ""))
+            else:
+                self.go("msg", "已关闭工作场景，只保留网段分类与业务分类的设置")
+            return
+
+        if path == "/roles/resolve":
+            data = load_cats(cfg)
+            rid = data["roles"].get("active") or ""
+            if not rid:
+                self.go("err", "还没选工作场景")
+                return
+            resolve_role(cfg, data, rid)
+            save_cats(cfg, data)
+            sync_ccd(cfg)
+            err = ((data["roles"]["cache"].get(rid) or {}).get("errors") or {})
+            audit(cfg, ip, "roles-resolve",
+                  "%s -> %d failed" % (rid, len(err.get("failed") or [])))
+            self.go("msg", "已重新解析「%s」%s"
+                    % (ROLE_NAME[rid],
+                       "，%d 个域名解析失败（见下方）" % len(err["failed"])
+                       if err.get("failed") else ""))
             return
 
         if path == "/cats/global":
