@@ -217,22 +217,34 @@ write_config() {
 import json, os, sys
 
 (path, phash, port, bind, upstream, gw, clients, cert, key) = sys.argv[1:10]
-cfg = {
+
+# 已存在则在其基础上更新，保留面板里配好的分流规则、DNS 策略等
+cfg = {}
+if os.path.isfile(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (ValueError, OSError):
+        cfg = {}
+
+cfg.update({
     "password_hash": phash,
     "port": int(port),
     "bind": bind,
     "clients_dir": clients,
-    "whitelist_file": "/etc/openvpn-panel/whitelist.txt",
-    "dnsmasq_conf": "/etc/dnsmasq.d/openvpn-whitelist.conf",
     "upstream_dns": upstream,
     "vpn_gateway": gw,
-    "apply_command": "systemctl reload-or-restart dnsmasq",
-    "ce_script": "/usr/local/sbin/openvpn-ce.sh",
     "tls_cert": cert,
     "tls_key": key,
-    "dns_mode": "split",
-    "cn_dns": "223.5.5.5",
-}
+})
+cfg.setdefault("whitelist_file", "/etc/openvpn-panel/whitelist.txt")
+cfg.setdefault("dnsmasq_conf", "/etc/dnsmasq.d/openvpn-whitelist.conf")
+cfg.setdefault("apply_command", "systemctl reload-or-restart dnsmasq")
+cfg.setdefault("ce_script", "/usr/local/sbin/openvpn-ce.sh")
+cfg.setdefault("dns_mode", "split")
+cfg.setdefault("cn_dns", "223.5.5.5")
+cfg.setdefault("routes", [])
+
 tmp = path + ".tmp"
 with open(tmp, "w", encoding="utf-8") as f:
     json.dump(cfg, f, ensure_ascii=False, indent=2)
@@ -283,9 +295,11 @@ EOF
 check_dnsmasq_conf() {
   local out
   if ! out=$(dnsmasq --test 2>&1); then
-    warn "dnsmasq 配置检查未通过: $out"
+    warn "dnsmasq 配置检查未通过:"
+    printf '%s\n' "$out" | sed 's/^/    /'
     return 1
   fi
+  log "dnsmasq 配置语法检查通过"
   return 0
 }
 
@@ -439,11 +453,11 @@ print_summary() {
   echo "  服务日志    : sudo journalctl -u openvpn-panel -f"
   echo "  卸载面板    : sudo bash install-panel.sh --uninstall"
   echo
-  echo "  ── 白名单说明 ──"
-  echo "  1. 面板里添加的域名会写进 ${DNSMASQ_CONF}"
-  echo "  2. 客户端 DNS 已被改为 ${VPN_GATEWAY}，只有白名单域名能解析"
-  echo "  3. 其余域名一律返回 0.0.0.0，即无法访问"
-  echo "  4. 白名单为空 = 全部阻断，记得先加几个域名再点「应用」"
+  echo "  ── 分流说明 ──"
+  echo "  1. 客户端 DNS 已指向 ${VPN_GATEWAY}，由本机 dnsmasq 统一解析"
+  echo "  2. 默认「分流」策略：不阻断任何域名，国内域名用 223.5.5.5 就近解析"
+  echo "  3. 谁走 VPN 由 .ovpn 里的路由决定（国内 IP 段直连，其余走 VPN）"
+  echo "  4. 想改成「只放行白名单」可在面板里切换，注意国内网站也会一起打不开"
   echo
   if [[ "$PANEL_BIND" == "0.0.0.0" ]] && ! $USE_TLS; then
     echo "  ⚠ 面板走的是明文 HTTP，密码和 .ovpn（含客户端证书）在公网上裸传。"
@@ -471,12 +485,22 @@ main() {
   install_deps
   install_panel_bin
 
-  local hash cert key
-  if [[ -z "$ADMIN_PASS" ]]; then
-    ADMIN_PASS=$(gen_password)
-    info "已生成随机密码"
+  local hash cert key keep_pass=false
+  if [[ -n "$ADMIN_PASS" ]]; then
+    hash=$(hash_password "$ADMIN_PASS")
+  else
+    # 未指定 --password 时沿用已有密码，避免重装把密码改掉
+    hash=$(python3 -c "import json,sys;print(json.load(open(sys.argv[1])).get('password_hash',''))" \
+             "$PANEL_CONF" 2>/dev/null || true)
+    if [[ -n "$hash" ]]; then
+      keep_pass=true
+      info "沿用已有的面板密码（未指定 --password）"
+    else
+      ADMIN_PASS=$(gen_password)
+      info "已生成随机密码"
+      hash=$(hash_password "$ADMIN_PASS")
+    fi
   fi
-  hash=$(hash_password "$ADMIN_PASS")
   [[ -n "$hash" ]] || die "生成密码哈希失败"
 
   cert=""; key=""
@@ -489,15 +513,19 @@ main() {
   fi
 
   write_config "$hash" "$cert" "$key"
+  $keep_pass && ADMIN_PASS="（未改动，仍是原来的密码）"
 
   [[ -f "$PANEL_WHITELIST" ]] || : > "$PANEL_WHITELIST"
   chmod 0600 "$PANEL_WHITELIST"
 
   write_dnsmasq_base
-  # 先生成一份「全阻断」的初始配置，保证装完即为管控状态
+  # 按当前 DNS 策略生成解析规则（默认分流，不阻断）
   PANEL_CONFIG="$PANEL_CONF" python3 "$PANEL_BIN" --apply >/dev/null 2>&1 || true
-  check_dnsmasq_conf || warn "配置有告警，请检查 dnsmasq 日志"
-  restart_dnsmasq || warn "dnsmasq 未正常运行，白名单暂不生效"
+  check_dnsmasq_conf || warn "dnsmasq 配置检查未通过，见上方输出"
+  restart_dnsmasq || {
+    warn "dnsmasq 未正常运行，客户端将无法解析域名"
+    warn "常见原因：配置里出现重复关键字。可执行 dnsmasq --test 看具体行号"
+  }
 
   patch_openvpn_dns
   install_service

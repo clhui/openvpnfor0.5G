@@ -37,6 +37,8 @@ SPLIT_MODE=${SPLIT_MODE:-china-direct}
 CN_CIDR_CACHE="/etc/openvpn/ce-cn-cidrs.txt"
 # 面板（openvpn-panel.py）维护的自定义分流规则，格式每行: via <IP或CIDR> / direct <IP或CIDR>
 EXTRA_ROUTES_FILE="/etc/openvpn/ce-extra-routes.conf"
+# 安装时把内置国外网段落盘，供面板「规则命中测试」复用，避免两处维护
+FOREIGN_CIDR_FILE="/etc/openvpn/ce-foreign-cidrs.txt"
 CN_CIDR_URLS=(
   "https://raw.githubusercontent.com/17mon/china_ip_list/master/china_ip_list.txt"
   "https://ispip.clang.cn/all_cn.txt"
@@ -142,6 +144,22 @@ VPN_PUBLIC_IP=${VPN_PUBLIC_IP}
 SPLIT_MODE=${SPLIT_MODE}
 EOF
   chmod 600 "$STATE_FILE"
+
+  # 内置国外网段落盘，供面板做规则命中测试
+  if [[ ${#FOREIGN_CIDRS[@]} -gt 0 ]]; then
+    printf '%s\n' "${FOREIGN_CIDRS[@]}" > "$FOREIGN_CIDR_FILE" 2>/dev/null || true
+  fi
+}
+
+install_self() {
+  local dst="/usr/local/sbin/openvpn-ce.sh"
+  local src="${BASH_SOURCE[0]:-}"
+  [[ -n "$src" && -f "$src" ]] || return 0
+  src="$(cd "$(dirname "$src")" 2>/dev/null && pwd)/$(basename "$src")"
+  [[ "$src" == "$dst" ]] && return 0
+  if install -m 0755 "$src" "$dst" 2>/dev/null; then
+    log "✅ 脚本已安装到 ${dst}（面板的「新建客户端」可直接调用）"
+  fi
 }
 
 detect_public_ip() {
@@ -654,6 +672,7 @@ cmd_install() {
   fi
 
   install_packages
+  install_self
   detect_public_ip || warn "未能自动探测公网 IP，请稍后用 --ip 重新生成客户端配置"
   log "客户端连接地址: ${VPN_PUBLIC_IP:-<未探测到>}"
 

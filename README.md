@@ -267,21 +267,29 @@ sudo bash install-panel.sh --port 8080 --password '你的密码'
 
 功能：
 
-- **客户端配置下载**：列出所有 `.ovpn`，点一下就下载
-- **新建客户端**：填个名字，后台签发证书
+- **客户端管理**：新建、下载、**吊销**（删除配置并更新 CRL，立即失效）
+- **一次性下载链接**：生成 5 分钟有效、下载一次即失效的短链，发给别人不用给面板密码
+- **在线连接**：谁在线、来源 IP、内网 IP、上下行流量、连接时长
+- **服务健康**：VPN / dnsmasq / 面板三个服务的状态与一键重启
 - **DNS 策略**：分流（不阻断）／白名单管控（只放行列表内域名，其余返回 0.0.0.0）
-- **代理范围**：按域名或 IP/CIDR 指定「走 VPN」还是「直连」，保存后自动重新生成全部 `.ovpn`
+- **代理范围**：按域名或 IP/CIDR 指定「走 VPN」还是「直连」，支持批量导入和**规则命中测试**
+- **安全**：TOTP 二次验证、操作审计日志、PKI 备份下载
 
-> OpenVPN 只能按 IP 分流，域名在保存时会解析成当前 IP 写入配置。CDN 站点 IP 会变，面板上点「重新解析」刷新即可。
+> OpenVPN 只能按 IP 分流，域名在保存时会解析成当前 IP 写入配置。CDN 站点 IP 会变，
+> 面板上点「重新解析」刷新即可；也可以由面板每 24 小时自动刷新一次。
 
 安装脚本会把客户端 DNS 指向 VPN 网关，并生成 systemd 服务：
 
 ```bash
 systemctl status openvpn-panel
-openvpn-panel.py --status              # 查看当前策略与规则
-openvpn-panel.py --set-password '新密码'  # 重置面板密码
-openvpn-panel.py --apply               # 重新生成 dnsmasq 配置
-sudo bash install-panel.sh --uninstall # 卸载面板（不动 VPN）
+openvpn-panel.py --status                 # 当前策略、规则、在线连接
+openvpn-panel.py --set-password '新密码'   # 重置面板密码
+openvpn-panel.py --totp-reset             # 手机丢了，清除二次验证
+openvpn-panel.py --audit 100              # 最近 100 条操作记录
+openvpn-panel.py --apply                  # 重新生成 dnsmasq 配置
+sudo bash install-panel.sh --uninstall    # 卸载面板（不动 VPN）
 ```
+
+重跑 `install-panel.sh` 是安全的：会保留已有密码和面板里配好的规则。
 
 > ⚠️ 面板默认是明文 HTTP，登录密码和含客户端证书的 `.ovpn` 会在公网裸传。加 `--tls` 启用自签 HTTPS，或用 `--bind 127.0.0.1` 配合 SSH 隧道访问。

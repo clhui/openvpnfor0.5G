@@ -2,9 +2,13 @@
 # -*- coding: utf-8 -*-
 """
 OpenVPN 管理面板
-  - 客户端配置下载（autologin，证书认证，无需账号密码）
-  - 新建客户端（调用 openvpn-ce.sh add-client）
-  - 域名白名单管理（只允许白名单域名，其余通过 dnsmasq 返回 0.0.0.0 阻断）
+
+  - 客户端配置下载（autologin，证书认证）+ 一次性下载链接
+  - 新建 / 吊销客户端
+  - 在线连接状态、服务健康与重启
+  - DNS 策略：分流（不阻断） / 白名单管控
+  - 代理范围：按域名或 IP/CIDR 指定走 VPN 或直连，支持批量导入与命中测试
+  - TOTP 二次验证、操作审计、PKI 备份
 
 仅依赖 Python 标准库。
 """
@@ -13,13 +17,18 @@ import base64
 import hashlib
 import hmac
 import html
+import io
+import ipaddress
 import json
 import os
 import re
 import secrets
 import socket
+import struct
 import subprocess
 import sys
+import tarfile
+import threading
 import time
 import urllib.parse
 from http.cookies import SimpleCookie
@@ -31,9 +40,13 @@ CONFIG_PATH = os.environ.get("PANEL_CONFIG", DEFAULT_CONFIG_PATH)
 SESSION_TTL = 8 * 3600          # 会话有效期
 LOGIN_MAX_FAILS = 5             # 连续失败次数上限
 LOGIN_LOCK_SECONDS = 300        # 触发后锁定时长
+TOKEN_TTL = 300                 # 一次性下载链接有效期
 
 _sessions = {}                  # token -> expire_ts
 _fails = {}                     # ip -> [count, lock_until]
+_dl_tokens = {}                 # token -> (name, expire_ts)
+_cidr_cache = {}                # (path, mtime) -> [ip_network]
+CFG = {}
 
 
 # ---------------------------------------------------------------------------
@@ -53,22 +66,43 @@ def load_config():
     cfg.setdefault("ce_script", "/usr/local/sbin/openvpn-ce.sh")
     cfg.setdefault("tls_cert", "")
     cfg.setdefault("tls_key", "")
-    # dns_mode: split=分流（正常解析，国内网站不受影响） / whitelist=只放行白名单
+    # dns_mode: split=分流（正常解析） / whitelist=只放行白名单
     cfg.setdefault("dns_mode", "split")
     cfg.setdefault("cn_dns", "223.5.5.5")
     # 自定义分流规则: [{"target": "example.com", "via": "vpn"|"direct", "ips": [...]}]
     cfg.setdefault("routes", [])
     cfg.setdefault("routes_file", "/etc/openvpn/ce-extra-routes.conf")
+    # 运维
+    cfg.setdefault("status_log", "/var/log/openvpn/openvpn-status.log")
+    cfg.setdefault("audit_log", "/var/log/openvpn-panel-audit.log")
+    cfg.setdefault("pki_dir", "/etc/openvpn/easy-rsa/pki")
+    cfg.setdefault("install_conf", "/etc/openvpn/ce-install.conf")
+    cfg.setdefault("cn_cidr_file", "/etc/openvpn/ce-cn-cidrs.txt")
+    cfg.setdefault("foreign_cidr_file", "/etc/openvpn/ce-foreign-cidrs.txt")
+    cfg.setdefault("services", ["openvpn-server@server", "dnsmasq", "openvpn-panel"])
+    cfg.setdefault("totp_secret", "")
+    cfg.setdefault("totp_pending", "")
+    cfg.setdefault("auto_refresh_hours", 24)
     return cfg
 
 
+def save_config(cfg):
+    tmp = CONFIG_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CONFIG_PATH)
+
+
+# ---------------------------------------------------------------------------
+# 密码 / TOTP
+# ---------------------------------------------------------------------------
 def verify_password(cfg, password):
     stored = cfg.get("password_hash", "")
     parts = stored.split("$")
     if len(parts) != 3 or parts[0] != "sha256":
         return False
-    salt = parts[1]
-    expect = parts[2]
+    salt, expect = parts[1], parts[2]
     calc = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
     return hmac.compare_digest(calc, expect)
 
@@ -79,12 +113,60 @@ def make_password_hash(password):
     return "sha256$%s$%s" % (salt, h)
 
 
-def save_config(cfg):
-    tmp = CONFIG_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, CONFIG_PATH)
+def new_totp_secret():
+    raw = secrets.token_bytes(20)
+    return base64.b32encode(raw).decode("ascii").rstrip("=")
+
+
+def _totp_code(secret, counter, digits=6):
+    pad = "=" * ((8 - len(secret) % 8) % 8)
+    key = base64.b32decode(secret.upper() + pad)
+    h = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    off = h[-1] & 0x0F
+    num = struct.unpack(">I", h[off:off + 4])[0] & 0x7FFFFFFF
+    return str(num % (10 ** digits)).zfill(digits)
+
+
+def totp_verify(secret, code, window=1):
+    if not secret or not code:
+        return False
+    code = code.strip().replace(" ", "")
+    if not code.isdigit():
+        return False
+    now = int(time.time()) // 30
+    for delta in range(-window, window + 1):
+        if hmac.compare_digest(_totp_code(secret, now + delta), code):
+            return True
+    return False
+
+
+def otpauth_uri(secret, label="OpenVPN Panel"):
+    return ("otpauth://totp/%s?secret=%s&issuer=OpenVPN&period=30&digits=6"
+            % (urllib.parse.quote(label), secret))
+
+
+# ---------------------------------------------------------------------------
+# 审计
+# ---------------------------------------------------------------------------
+def audit(cfg, ip, action, detail=""):
+    line = "%s\t%s\t%s\t%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), ip, action, detail)
+    try:
+        d = os.path.dirname(cfg["audit_log"])
+        if d:
+            os.makedirs(d, exist_ok=True)
+        with open(cfg["audit_log"], "a", encoding="utf-8") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+
+def read_audit(cfg, limit=200):
+    try:
+        with open(cfg["audit_log"], "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return []
+    return [x.rstrip("\n") for x in lines[-limit:]][::-1]
 
 
 # ---------------------------------------------------------------------------
@@ -130,21 +212,30 @@ def read_whitelist(cfg):
 
 def write_whitelist(cfg, domains):
     path = cfg["whitelist_file"]
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write("# OpenVPN 域名白名单（每行一个，由管理面板维护）\n")
-        for d in domains:
-            f.write(d + "\n")
+        for x in domains:
+            f.write(x + "\n")
     os.replace(tmp, path)
 
 
+# ---------------------------------------------------------------------------
+# dnsmasq
+# ---------------------------------------------------------------------------
 def render_dnsmasq_conf(cfg, domains):
     """生成 dnsmasq 配置
 
     split     : 正常解析，国内域名走国内 DNS、其余走上游；不阻断任何域名，
                 谁走 VPN 由客户端路由决定（推荐，国内网站不受影响）
     whitelist : 只放行白名单，其余全部返回 0.0.0.0
+
+    注意：端口、监听地址、no-resolv 等服务器级参数由
+    /etc/dnsmasq.d/00-openvpn-panel-base.conf 统一配置，这里只写解析规则。
+    两个文件重复写 no-resolv 会让 dnsmasq 报 "illegal repeated keyword" 起不来。
     """
     mode = cfg.get("dns_mode", "split")
     head = [
@@ -152,18 +243,12 @@ def render_dnsmasq_conf(cfg, domains):
         "# 生成时间: %s" % time.strftime("%Y-%m-%d %H:%M:%S"),
         "# 模式: %s" % ("分流（不阻断任何域名）" if mode == "split"
                         else "白名单管控（其余域名全部阻断）"),
-        "",
-        "# 只监听 VPN 内网网关，不影响宿主其他网卡",
-        "listen-address=%s" % cfg["vpn_gateway"],
-        "bind-dynamic",
-        "no-resolv",
-        "no-hosts",
-        "cache-size=2000",
+        "# 监听/缓存参数见 00-openvpn-panel-base.conf，此处只放解析规则",
         "",
     ]
 
     if mode == "split":
-        lines = head + ["# 国内域名：交给国内 DNS，解析到就近节点", ]
+        lines = head + ["# 国内域名：交给国内 DNS，解析到就近节点"]
         cn_dns = cfg.get("cn_dns", "")
         if cn_dns:
             for suf in CN_DOMAIN_SUFFIXES:
@@ -190,7 +275,9 @@ def render_dnsmasq_conf(cfg, domains):
 def apply_dnsmasq(cfg, domains):
     conf = render_dnsmasq_conf(cfg, domains)
     path = cfg["dnsmasq_conf"]
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(conf)
@@ -201,14 +288,62 @@ def apply_dnsmasq(cfg, domains):
             cfg["apply_command"], shell=True,
             capture_output=True, text=True, timeout=30,
         )
-        ok = proc.returncode == 0
-        return ok, (proc.stdout + proc.stderr).strip()[:800]
+        return proc.returncode == 0, (proc.stdout + proc.stderr).strip()[:800]
     except Exception as e:  # noqa: BLE001
         return False, str(e)
 
 
 # ---------------------------------------------------------------------------
-# 自定义分流规则（域名 / IP）
+# 客户端
+# ---------------------------------------------------------------------------
+CLIENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def list_clients(cfg):
+    d = cfg["clients_dir"]
+    if not os.path.isdir(d):
+        return []
+    out = []
+    for name in sorted(os.listdir(d)):
+        if not name.endswith(".ovpn"):
+            continue
+        p = os.path.join(d, name)
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        out.append({
+            "name": name[:-5],
+            "size": st.st_size,
+            "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime)),
+        })
+    return out
+
+
+def _run_ce(cfg, args, timeout=180):
+    script = cfg["ce_script"]
+    if not os.path.exists(script):
+        return False, "未找到 %s，请先部署 openvpn-ce.sh" % script
+    try:
+        proc = subprocess.run(
+            ["bash", script] + args,
+            capture_output=True, text=True, timeout=timeout,
+        )
+        return proc.returncode == 0, (proc.stdout + proc.stderr).strip()[-600:]
+    except Exception as e:  # noqa: BLE001
+        return False, str(e)
+
+
+def create_client(cfg, name):
+    return _run_ce(cfg, ["add-client", name], timeout=120)
+
+
+def revoke_client(cfg, name):
+    return _run_ce(cfg, ["revoke", name], timeout=120)
+
+
+# ---------------------------------------------------------------------------
+# 分流规则
 # ---------------------------------------------------------------------------
 IPV4_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}$")
 CIDR_RE = re.compile(r"^(?:\d{1,3}\.){3}\d{1,3}/\d{1,2}$")
@@ -279,46 +414,202 @@ def regenerate_clients(cfg):
     return True, "规则已保存，%d 个客户端配置已重新生成，请重新下载 .ovpn" % len(names)
 
 
-# ---------------------------------------------------------------------------
-# 客户端
-# ---------------------------------------------------------------------------
-CLIENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+def load_cidr_list(path):
+    nets = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                try:
+                    nets.append(ipaddress.ip_network(line, strict=False))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return nets
 
 
-def list_clients(cfg):
-    d = cfg["clients_dir"]
-    if not os.path.isdir(d):
+def cidr_list(path):
+    try:
+        st = os.stat(path)
+    except OSError:
         return []
+    key = (path, st.st_mtime)
+    if key not in _cidr_cache:
+        _cidr_cache.clear()
+        _cidr_cache[key] = load_cidr_list(path)
+    return _cidr_cache[key]
+
+
+def read_split_mode(cfg):
+    try:
+        with open(cfg["install_conf"], "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("SPLIT_MODE="):
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return "unknown"
+
+
+def decide_route(cfg, ip_str):
+    """判断某个 IP 的走向，用于界面上的规则命中测试"""
+    try:
+        ip = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return "无法判断"
+
+    # 1. 面板自定义规则，最长前缀优先
+    best, best_len = None, -1
+    for e in cfg.get("routes", []):
+        for t in e.get("ips", []):
+            try:
+                net = ipaddress.ip_network(t, strict=False)
+            except ValueError:
+                continue
+            if ip in net and net.prefixlen > best_len:
+                best, best_len = e.get("via"), net.prefixlen
+    if best:
+        return "走 VPN（面板规则 /%d）" % best_len if best == "vpn" \
+            else "直连（面板规则 /%d）" % best_len
+
+    mode = read_split_mode(cfg)
+    if mode == "all":
+        return "走 VPN（全局代理）"
+    if mode == "china-direct":
+        nets = cidr_list(cfg["cn_cidr_file"])
+        if not nets:
+            return "走 VPN（国内清单缺失，已回退全局）"
+        for net in nets:
+            if ip in net:
+                return "直连（命中国内 IP 段）"
+        return "走 VPN（非国内 IP 段）"
+    if mode == "foreign":
+        nets = cidr_list(cfg["foreign_cidr_file"])
+        if not nets:
+            return "直连（国外清单缺失）"
+        for net in nets:
+            if ip in net:
+                return "走 VPN（命中内置国外段）"
+        return "直连（不在内置国外段）"
+    return "无法判断（未读取到分流模式）"
+
+
+def decide_dns(cfg, domain):
+    if cfg.get("dns_mode") != "whitelist":
+        for suf in CN_DOMAIN_SUFFIXES:
+            if domain == suf or domain.endswith("." + suf):
+                return "交给国内 DNS %s 解析（就近节点）" % cfg.get("cn_dns")
+        return "交给上游 DNS %s 解析" % cfg["upstream_dns"]
+    for d in read_whitelist(cfg):
+        if domain == d or domain.endswith("." + d):
+            return "放行（白名单命中 %s）" % d
+    return "阻断（返回 0.0.0.0）"
+
+
+def explain(cfg, target):
+    """返回几行人类可读的判断结果"""
+    t = target.strip().lower()
+    kind, val = resolve_target(t)
     out = []
-    for name in sorted(os.listdir(d)):
-        if not name.endswith(".ovpn"):
-            continue
-        p = os.path.join(d, name)
-        try:
-            st = os.stat(p)
-        except OSError:
-            continue
-        out.append({
-            "name": name[:-5],
-            "size": st.st_size,
-            "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime)),
-        })
+    if kind in ("ip", "cidr"):
+        for ip in val:
+            if "/" in ip:
+                out.append("%s 整段 → %s" % (ip, decide_route(cfg, ip.split("/")[0])))
+            else:
+                out.append("%s → %s" % (ip, decide_route(cfg, ip)))
+        return out
+    out.append("DNS：%s" % decide_dns(cfg, t))
+    if kind is None:
+        out.append("解析失败：%s" % val)
+        return out
+    out.append("解析到 %d 个 IP：" % len(val))
+    for ip in val:
+        out.append("　%s → %s" % (ip, decide_route(cfg, ip)))
     return out
 
 
-def create_client(cfg, name):
-    script = cfg["ce_script"]
-    if not os.path.exists(script):
-        return False, "未找到 %s，请先部署 openvpn-ce.sh" % script
+# ---------------------------------------------------------------------------
+# 在线状态 / 服务
+# ---------------------------------------------------------------------------
+def human_size(n):
+    n = float(n or 0)
+    if n < 1024:
+        return "%d B" % n
+    for unit in ("KB", "MB", "GB"):
+        n /= 1024.0
+        if n < 1024 or unit == "GB":
+            return "%.1f %s" % (n, unit)
+    return "%.1f GB" % n
+
+
+def parse_status(cfg):
+    """解析 openvpn-status.log，返回在线列表；文件不存在返回 None"""
+    path = cfg["status_log"]
+    if not os.path.isfile(path):
+        return None
+    rows = []
     try:
-        proc = subprocess.run(
-            ["bash", script, "add-client", name],
-            capture_output=True, text=True, timeout=120,
-        )
-        ok = proc.returncode == 0
-        return ok, (proc.stdout + proc.stderr).strip()[-800:]
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            in_table = False
+            for line in f:
+                line = line.rstrip("\n")
+                if line.startswith("Common Name,"):
+                    in_table = True
+                    continue
+                if not in_table:
+                    continue
+                if (not line.strip() or line.startswith("ROUTING TABLE")
+                        or line.startswith("GLOBAL STATS")
+                        or line.startswith("Updated,")):
+                    break
+                parts = line.split(",")
+                if len(parts) < 6:
+                    continue
+                rows.append({
+                    "name": parts[0],
+                    "real": parts[1],
+                    "vip": parts[2],
+                    "recv": int(parts[3]) if parts[3].isdigit() else 0,
+                    "sent": int(parts[4]) if parts[4].isdigit() else 0,
+                    "since": ",".join(parts[5:]).strip(),
+                })
+    except OSError:
+        return None
+    return rows
+
+
+def service_state(name):
+    try:
+        p = subprocess.run(["systemctl", "is-active", name],
+                           capture_output=True, text=True, timeout=5)
+        return (p.stdout or "").strip() or "unknown"
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
+def restart_service(cfg, name):
+    if name not in cfg.get("services", []):
+        return False, "不允许操作该服务"
+    try:
+        p = subprocess.run(["systemctl", "restart", name],
+                           capture_output=True, text=True, timeout=60)
+        return p.returncode == 0, (p.stdout + p.stderr).strip()[:400] or "已重启"
     except Exception as e:  # noqa: BLE001
         return False, str(e)
+
+
+def make_backup(cfg):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        pki = cfg["pki_dir"]
+        if os.path.isdir(pki):
+            tar.add(pki, arcname="pki")
+        if os.path.isfile(CONFIG_PATH):
+            tar.add(CONFIG_PATH, arcname="config.json")
+    return buf.getvalue()
 
 
 # ---------------------------------------------------------------------------
@@ -330,7 +621,7 @@ CSS = """
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);
 font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
-.wrap{max-width:920px;margin:0 auto;padding:24px 16px 60px}
+.wrap{max-width:960px;margin:0 auto;padding:24px 16px 60px}
 h1{font-size:20px;margin:0 0 4px}
 h2{font-size:15px;margin:0 0 12px;font-weight:600}
 .sub{color:var(--muted);font-size:13px;margin-bottom:20px}
@@ -341,37 +632,45 @@ th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--line);font-s
 th{color:var(--muted);font-weight:500}
 tr:last-child td{border-bottom:none}
 td.num{width:92px;color:var(--muted)}
-td.act{width:136px;text-align:right}
-input[type=text],input[type=password]{width:100%;padding:8px 10px;border:1px solid var(--line);
-border-radius:6px;font-size:14px;background:#fff;color:var(--text)}
-input:focus{outline:2px solid rgba(37,99,235,.25);border-color:var(--accent)}
-button,.btn{display:inline-block;padding:8px 14px;border:1px solid var(--line);border-radius:6px;
+td.act{width:210px;text-align:right;white-space:nowrap}
+input[type=text],input[type=password],textarea,select{width:100%;padding:8px 10px;
+border:1px solid var(--line);border-radius:6px;font-size:14px;background:#fff;color:var(--text)}
+textarea{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;resize:vertical}
+input:focus,textarea:focus{outline:2px solid rgba(37,99,235,.25);border-color:var(--accent)}
+button,.btn{display:inline-block;padding:7px 13px;border:1px solid var(--line);border-radius:6px;
 background:#fff;color:var(--text);font-size:13px;cursor:pointer;text-decoration:none}
 button:hover,.btn:hover{border-color:#c9ced6;background:#fafbfc}
 .primary{background:var(--accent);border-color:var(--accent);color:#fff}
 .primary:hover{background:#1d4ed8;border-color:#1d4ed8;color:#fff}
 .danger{color:var(--danger);border-color:#f0c9c9}
 .danger:hover{background:#fef2f2}
-.row{display:flex;gap:8px;align-items:center}
-.row input{flex:1}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.row input[type=text]{flex:1;min-width:180px}
+.row select{width:auto;min-width:96px}
 .msg{padding:10px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}
 .msg.ok{background:#ecfdf3;color:var(--ok);border:1px solid #c7f0d6}
 .msg.err{background:#fef2f2;color:var(--danger);border:1px solid #f5cdcd}
 .msg.warn{background:#fffbeb;color:var(--warn);border:1px solid #f7e3b5}
 .tag{display:inline-block;padding:1px 7px;border-radius:20px;font-size:11px;
-background:#eef2ff;color:#4338ca}
+background:#eef2ff;color:#4338ca;font-weight:400}
+.tag.on{background:#ecfdf3;color:var(--ok)}
+.tag.off{background:#fef2f2;color:var(--danger)}
 .empty{color:var(--muted);font-size:13px;padding:14px 0}
 .top{display:flex;justify-content:space-between;align-items:center;margin-bottom:20px}
 .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+pre.mono{background:#fbfcfd;border:1px solid var(--line);border-radius:8px;
+padding:12px;overflow:auto;max-height:460px;margin:0;line-height:1.7}
+.hint{color:var(--muted);font-size:12px;margin-top:8px}
 """
 
 
 def page(title, body, authed=True):
     nav = ""
     if authed:
-        nav = '<div class="top"><div><h1>OpenVPN 管理面板</h1>' \
-              '<div class="sub">配置下载 · 域名白名单</div></div>' \
-              '<a class="btn" href="/logout">退出</a></div>'
+        nav = ('<div class="top"><div><h1>OpenVPN 管理面板</h1>'
+               '<div class="sub" style="margin:0">客户端 · 分流 · 运维</div></div>'
+               '<div><a class="btn" href="/audit">审计日志</a> '
+               '<a class="btn" href="/logout">退出</a></div></div>')
     return (
         "<!doctype html><html lang=zh-CN><head><meta charset=utf-8>"
         "<meta name=viewport content='width=device-width,initial-scale=1'>"
@@ -380,25 +679,321 @@ def page(title, body, authed=True):
     )
 
 
-def login_page(err=""):
+def login_page(err="", need_totp=False):
     msg = '<div class="msg err">%s</div>' % html.escape(err) if err else ""
+    totp_input = ""
+    if need_totp:
+        totp_input = ('<div style="margin-bottom:12px">'
+                      '<input type="text" name="code" placeholder="动态验证码（6 位）" '
+                      'inputmode="numeric" autocomplete="one-time-code" required></div>')
     body = """
 <div class="card" style="max-width:380px;margin:60px auto">
   <h1 style="margin-bottom:16px">OpenVPN 管理面板</h1>
   %s
   <form method=post action="/login">
-    <div class="row" style="margin-bottom:12px">
+    <div style="margin-bottom:12px">
       <input type="password" name="password" placeholder="管理密码" autofocus required>
     </div>
+    %s
     <button class="primary" style="width:100%%">登录</button>
   </form>
-</div>""" % msg
+</div>""" % (msg, totp_input)
     return page("登录", body, authed=False)
 
 
-def dashboard(cfg, msg="", err="", warn=""):
+def card_clients(cfg, clients):
+    if clients:
+        rows = "".join(
+            '<tr><td><b>%s</b></td><td class=mono>%s</td><td class=num>%s</td>'
+            '<td class=act>'
+            '<a class="btn" href="/download/%s">下载</a> '
+            '<form method=post action="/download-token" style=display:inline>'
+            '<input type=hidden name=name value="%s">'
+            '<button>一次性链接</button></form> '
+            '<form method=post action="/clients/revoke" style=display:inline '
+            'onsubmit="return confirm(\'吊销 %s 后该配置立即失效，确定？\')">'
+            '<input type=hidden name=name value="%s">'
+            '<button class="danger">吊销</button></form>'
+            '</td></tr>'
+            % (html.escape(c["name"]), c["mtime"], "%d B" % c["size"],
+               urllib.parse.quote(c["name"]),
+               html.escape(c["name"]), html.escape(c["name"]), html.escape(c["name"]))
+            for c in clients
+        )
+        table = ("<table><tr><th>名称</th><th>更新时间</th><th>大小</th><th></th></tr>%s</table>"
+                 % rows)
+    else:
+        table = '<div class="empty">还没有客户端配置，用下面的表单新建一个。</div>'
+
+    return f"""
+<div class="card">
+  <h2>客户端配置 <span class="tag">autologin · 无需账号密码</span></h2>
+  {table}
+  <form method=post action="/clients/new" class="row" style="margin-top:14px">
+    <input type="text" name="name" placeholder="新客户端名称，如 phone / laptop" required>
+    <button class="primary">新建</button>
+  </form>
+  <div class="hint">下载后直接导入客户端即可连接。吊销会删除配置并更新 CRL，立即失效。</div>
+</div>
+"""
+
+
+def card_online(cfg, online):
+    if online is None:
+        inner = ('<div class="empty">读不到状态文件，可能还没部署社区版，'
+                 '或服务端没有客户端连接过。</div>')
+    elif not online:
+        inner = '<div class="empty">当前没有客户端在线。</div>'
+    else:
+        rows = "".join(
+            "<tr><td><b>%s</b></td><td class=mono>%s</td><td class=mono>%s</td>"
+            "<td class=num>%s</td><td class=num>%s</td><td class=mono>%s</td></tr>"
+            % (html.escape(r["name"]), html.escape(r["real"]), html.escape(r["vip"]),
+               human_size(r["recv"]), human_size(r["sent"]), html.escape(r["since"]))
+            for r in online
+        )
+        inner = ("<table><tr><th>客户端</th><th>来源地址</th><th>内网 IP</th>"
+                 "<th>接收</th><th>发送</th><th>连接时间</th></tr>%s</table>" % rows)
+
+    count = len(online) if online else 0
+    tag_cls = " on" if count else ""
+    return f"""
+<div class="card">
+  <h2>在线连接 <span class="tag{tag_cls}">{count} 个</span></h2>
+  {inner}
+  <div class="hint">数据来自 {html.escape(cfg["status_log"])}，随服务端写入刷新。</div>
+</div>
+"""
+
+
+def card_services(cfg):
+    rows = ""
+    for name in cfg.get("services", []):
+        st = service_state(name)
+        cls = "on" if st == "active" else "off"
+        rows += ('<tr><td class=mono>%s</td><td><span class="tag %s">%s</span></td>'
+                 '<td class=act><form method=post action="/services/restart" style=display:inline>'
+                 '<input type=hidden name=name value="%s">'
+                 '<button>重启</button></form></td></tr>'
+                 % (html.escape(name), cls, html.escape(st), html.escape(name)))
+    return f"""
+<div class="card">
+  <h2>服务状态</h2>
+  <table><tr><th>服务</th><th>状态</th><th></th></tr>{rows}</table>
+  <div class="hint">重启 dnsmasq 会短暂中断解析；重启 VPN 会断开所有在线连接。</div>
+</div>
+"""
+
+
+def card_mode(cfg):
+    split_on = (cfg.get("dns_mode", "split") == "split")
+    return f"""
+<div class="card">
+  <h2>DNS 策略</h2>
+  <div class="hint" style="margin:-6px 0 12px">决定客户端的域名解析方式，改完自动生效。</div>
+  <form method=post action="/mode">
+    <label style="display:block;padding:10px 0;border-bottom:1px solid var(--line)">
+      <input type=radio name=mode value=split {'checked' if split_on else ''}>
+      <b>分流（推荐）</b> — 正常解析，不阻断任何域名。国内网站直连、国外网站走 VPN，由客户端路由表决定。
+    </label>
+    <label style="display:block;padding:10px 0">
+      <input type=radio name=mode value=whitelist {'checked' if not split_on else ''}>
+      <b>白名单管控</b> — 只放行白名单里的域名，其余全部返回 0.0.0.0。注意：国内网站也会一起打不开。
+    </label>
+    <button class="primary" style="margin-top:6px">保存策略</button>
+  </form>
+</div>
+"""
+
+
+def card_routes(cfg, probe=""):
+    routes = cfg.get("routes", [])
+    if routes:
+        rrows = ""
+        for e in routes:
+            direction = "走 VPN" if e.get("via") == "vpn" else "直连"
+            ips = ", ".join(e.get("ips", [])) or "-"
+            rrows += (
+                '<tr><td class=mono>%s</td>'
+                '<td class=mono style="color:var(--muted)">%s</td>'
+                '<td><span class="tag">%s</span></td><td class=act>'
+                '<form method=post action="/routes/delete" style=display:inline>'
+                '<input type=hidden name=target value="%s">'
+                '<button class="danger">移除</button></form></td></tr>'
+            ) % (html.escape(e["target"]), html.escape(ips), direction,
+                 html.escape(e["target"]))
+        table = ('<table><tr><th>目标</th><th>解析到的 IP</th><th>走向</th><th></th></tr>'
+                 '%s</table>' % rrows)
+    else:
+        table = ('<div class="empty">还没有自定义规则。分流模式会按 IP 段自动判断，'
+                 '这里只用来给个别站点开小灶。</div>')
+
+    result = ""
+    if probe:
+        lines = explain(cfg, probe)
+        result = ('<div class="msg ok" style="margin-top:12px"><b>%s</b><br>%s</div>'
+                  % (html.escape(probe),
+                     "<br>".join(html.escape(x) for x in lines)))
+
+    return f"""
+<div class="card">
+  <h2>代理范围 <span class="tag">域名 / IP 自定义</span></h2>
+  <div class="hint" style="margin:-6px 0 12px">
+    OpenVPN 只能按 IP 分流，域名在保存时会解析成当前 IP 写进 .ovpn。
+    CDN 站点的 IP 会变，隔一阵点一次「重新解析」即可。
+  </div>
+  {table}
+  <form method=post action="/routes/add" class="row" style="margin-top:14px">
+    <input type="text" name="target" placeholder="域名或 IP/CIDR，如 chatgpt.com 或 1.2.3.0/24">
+    <select name="via">
+      <option value="vpn">走 VPN</option>
+      <option value="direct">直连</option>
+    </select>
+    <button class="primary">添加</button>
+  </form>
+
+  <details style="margin-top:14px">
+    <summary style="cursor:pointer;font-size:13px">批量导入（每行一条：目标 [vpn|direct]）</summary>
+    <form method=post action="/routes/import" style="margin-top:10px">
+      <textarea name="lines" rows="5" placeholder="chatgpt.com vpn&#10;openai.com vpn&#10;1.2.3.0/24 direct"></textarea>
+      <div class="row" style="margin-top:8px">
+        <select name="default_via">
+          <option value="vpn">未标注方向时 → 走 VPN</option>
+          <option value="direct">未标注方向时 → 直连</option>
+        </select>
+        <button class="primary">导入</button>
+      </div>
+    </form>
+  </details>
+
+  <form method=post action="/routes/apply" style="margin-top:14px">
+    <button>重新解析并生成全部客户端配置</button>
+  </form>
+
+  <form method=post action="/routes/test" class="row" style="margin-top:14px">
+    <input type="text" name="target" value="{html.escape(probe)}"
+           placeholder="输入域名或 IP，看它会走 VPN 还是直连">
+    <button>测试</button>
+  </form>
+  {result}
+</div>
+"""
+
+
+def card_whitelist(cfg, domains):
+    split_on = (cfg.get("dns_mode", "split") == "split")
+    if domains:
+        drows = "".join(
+            '<tr><td class=mono>%s</td><td class=act>'
+            '<form method=post action="/whitelist/delete" style=display:inline>'
+            '<input type=hidden name=domain value="%s">'
+            '<button class="danger">移除</button></form></td></tr>'
+            % (html.escape(d), html.escape(d))
+            for d in domains
+        )
+        table = "<table><tr><th>域名</th><th></th></tr>%s</table>" % drows
+    else:
+        table = '<div class="empty">白名单为空——管控模式下所有域名都会被阻断。</div>'
+
+    note = ('<div class="msg warn" style="margin-bottom:12px">当前是分流模式，白名单不参与阻断。'
+            '列表会保留，切回「白名单管控」后立即恢复作用。</div>' if split_on else
+            '<div class="hint" style="margin:-6px 0 12px">'
+            '未在列表中的域名一律返回 0.0.0.0 阻断。修改后需点击「应用」生效。</div>')
+    tag_cls = " off" if split_on else ""
+    tag_txt = "已停用（分流模式）" if split_on else "仅放行以下域名"
+
+    return f"""
+<div class="card">
+  <h2>域名白名单 <span class="tag{tag_cls}">{tag_txt}</span></h2>
+  {note}
+  {table}
+  <form method=post action="/whitelist" class="row" style="margin-top:14px">
+    <input type="text" name="domain" placeholder="添加域名，如 example.com（支持一行多个，逗号或空格分隔）">
+    <button class="primary">添加</button>
+  </form>
+  <form method=post action="/apply" style="margin-top:10px">
+    <button>应用配置到 dnsmasq</button>
+  </form>
+</div>
+"""
+
+
+def card_security(cfg, plaintext):
+    totp_on = bool(cfg.get("totp_secret"))
+    pending = cfg.get("totp_pending", "")
+
+    if totp_on:
+        body = ('<div class="msg ok">二次验证已开启，登录时需要密码 + 6 位动态码。</div>'
+                '<form method=post action="/totp/disable" class="row">'
+                '<input type="password" name="password" placeholder="输入管理密码以关闭" required>'
+                '<button class="danger">关闭二次验证</button></form>')
+    elif pending:
+        body = f"""
+<div class="msg warn">把下面这串密钥添加到身份验证器（Google Authenticator / 1Password / 微软验证器），
+然后输入它生成的 6 位动态码完成绑定。</div>
+<div class="mono" style="background:#fbfcfd;border:1px solid var(--line);border-radius:8px;
+padding:12px;margin-bottom:10px;word-break:break-all">{html.escape(pending)}</div>
+<div class="mono" style="color:var(--muted);margin-bottom:12px;word-break:break-all">
+{html.escape(otpauth_uri(pending))}</div>
+<form method=post action="/totp/enable" class="row">
+  <input type="text" name="code" placeholder="6 位动态码" inputmode="numeric" required>
+  <button class="primary">确认绑定</button>
+</form>
+<form method=post action="/totp/cancel" style="margin-top:10px">
+  <button>取消</button></form>
+"""
+    else:
+        body = ('<div class="hint" style="margin:0 0 12px">面板是整套 VPN 的总开关，'
+                '建议开启二次验证。纯离线计算，不依赖手机网络。</div>'
+                '<form method=post action="/totp/start">'
+                '<button class="primary">开启二次验证</button></form>')
+
+    tls_note = ""
+    if plaintext:
+        tls_note = ('<div class="msg err" style="margin-bottom:12px">'
+                    '当前是明文 HTTP，登录密码和含客户端私钥的 .ovpn 都在公网上裸传。'
+                    '建议重装时加 <code>--tls</code>，或把 <code>--bind</code> 改成 127.0.0.1 走 SSH 隧道。'
+                    '</div>')
+
+    tag_cls = " on" if totp_on else " off"
+    tag_txt = "二次验证已开启" if totp_on else "二次验证未开启"
+
+    return f"""
+<div class="card">
+  <h2>安全 <span class="tag{tag_cls}">{tag_txt}</span></h2>
+  {tls_note}
+  {body}
+</div>
+"""
+
+
+def card_summary(cfg, domains):
+    clients = list_clients(cfg)
+    routes = cfg.get("routes", [])
+    mode = read_split_mode(cfg)
+    dns_label = "分流" if cfg.get("dns_mode") == "split" else "白名单管控"
+    return f"""
+<div class="card">
+  <h2>当前生效配置</h2>
+  <div class="mono" style="color:var(--muted)">
+    DNS 策略: {dns_label} · 白名单 {len(domains)} 个 · 自定义规则 {len(routes)} 条
+    · 客户端 {len(clients)} 个<br>
+    分流模式: {html.escape(mode)} · 上游 DNS: {html.escape(cfg['upstream_dns'])}
+    · 国内 DNS: {html.escape(cfg.get('cn_dns', '-'))} · VPN 网关: {html.escape(cfg['vpn_gateway'])}
+  </div>
+  <div class="row" style="margin-top:14px">
+    <a class="btn" href="/backup">下载 PKI 备份（tar.gz）</a>
+    <span class="hint" style="margin:0">含 easy-rsa 证书与面板配置，泄露等于全量凭证泄露，注意保管。</span>
+  </div>
+</div>
+"""
+
+
+def dashboard(cfg, msg="", err="", warn="", probe=""):
     clients = list_clients(cfg)
     domains = read_whitelist(cfg)
+    online = parse_status(cfg)
+    plaintext = not (cfg.get("tls_cert") and cfg.get("tls_key"))
 
     banner = ""
     if msg:
@@ -408,172 +1003,51 @@ def dashboard(cfg, msg="", err="", warn=""):
     if warn:
         banner += '<div class="msg warn">%s</div>' % html.escape(warn)
 
-    # 客户端表
-    if clients:
-        rows = "".join(
-            "<tr><td><b>%s</b></td><td class=mono>%s</td><td class=num>%s</td>"
-            "<td class=act><a class='btn' href='/download/%s'>下载 .ovpn</a></td></tr>"
-            % (html.escape(c["name"]), c["mtime"], "%d B" % c["size"],
-               urllib.parse.quote(c["name"]))
-            for c in clients
-        )
-        client_table = "<table><tr><th>名称</th><th>更新时间</th><th>大小</th><th></th></tr>%s</table>" % rows
-    else:
-        client_table = '<div class="empty">还没有客户端配置，用下面的表单新建一个。</div>'
-
-    # 白名单
-    if domains:
-        drows = "".join(
-            "<tr><td class=mono>%s</td><td class=act>"
-            "<form method=post action='/whitelist/delete' style=display:inline>"
-            "<input type=hidden name=domain value='%s'>"
-            "<button class='danger'>移除</button></form></td></tr>"
-            % (html.escape(d), html.escape(d))
-            for d in domains
-        )
-        domain_table = "<table><tr><th>域名</th><th></th></tr>%s</table>" % drows
-    else:
-        domain_table = '<div class="empty">白名单为空——管控模式下所有域名都会被阻断。</div>'
-
-    mode = cfg.get("dns_mode", "split")
-    split_on = (mode == "split")
-
-    # 自定义分流规则
-    routes = cfg.get("routes", [])
-    if routes:
-        rrows = ""
-        for e in routes:
-            direction = "走 VPN" if e.get("via") == "vpn" else "直连"
-            ips = ", ".join(e.get("ips", [])) or "-"
-            rrows += (
-                "<tr><td class=mono>%s</td><td class=mono style='color:var(--muted)'>%s</td>"
-                "<td><span class=tag>%s</span></td><td class=act>"
-                "<form method=post action='/routes/delete' style=display:inline>"
-                "<input type=hidden name=target value='%s'>"
-                "<button class='danger'>移除</button></form></td></tr>"
-            ) % (html.escape(e["target"]), html.escape(ips), direction,
-                 html.escape(e["target"]))
-        route_table = ("<table><tr><th>目标</th><th>解析到的 IP</th><th>走向</th><th></th></tr>%s</table>"
-                       % rrows)
-    else:
-        route_table = ('<div class="empty">还没有自定义规则。分流模式会按 IP 段自动判断，'
-                       '这里只用来给个别站点开小灶。</div>')
-
-    route_card = """
-<div class="card">
-  <h2>代理范围 <span class="tag">域名 / IP 自定义</span></h2>
-  <div class="sub" style="margin:-6px 0 12px">
-    OpenVPN 只能按 IP 分流，所以域名在保存时会解析成当前 IP 写进 .ovpn。
-    Google、Cloudflare 这类 CDN 站点的 IP 会变，隔一阵点一次「重新解析」即可。
-  </div>
-  %s
-  <form method=post action="/routes/add" class="row" style="margin-top:14px">
-    <input type="text" name="target" placeholder="域名或 IP/CIDR，如 chatgpt.com 或 1.2.3.0/24">
-    <select name="via" style="padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:#fff">
-      <option value="vpn">走 VPN</option>
-      <option value="direct">直连</option>
-    </select>
-    <button class="primary">添加</button>
-  </form>
-  <form method=post action="/routes/apply" style="margin-top:10px">
-    <button>重新解析并生成全部客户端配置</button>
-  </form>
-  <div class="sub" style="margin:10px 0 0">
-    当前分流模式由部署时决定：china-direct 默认全部走 VPN、国内段直连；
-    foreign 默认只走内置国外段。这里的规则会覆盖在上面。
-  </div>
-</div>
-""" % route_table
-
-    mode_card = """
-<div class="card">
-  <h2>DNS 策略</h2>
-  <div class="sub" style="margin:-6px 0 12px">
-    决定客户端的域名解析方式，改完自动生效。
-  </div>
-  <form method=post action="/mode">
-    <label style="display:block;padding:10px 0;border-bottom:1px solid var(--line)">
-      <input type=radio name=mode value=split %s>
-      <b>分流（推荐）</b> — 正常解析，不阻断任何域名。
-      国内网站直连、国外网站走 VPN，由客户端路由表决定。
-    </label>
-    <label style="display:block;padding:10px 0">
-      <input type=radio name=mode value=whitelist %s>
-      <b>白名单管控</b> — 只放行下面列表里的域名，其余全部返回 0.0.0.0。
-      注意：国内网站也会一起打不开。
-    </label>
-    <button class="primary" style="margin-top:6px">保存策略</button>
-  </form>
-</div>
-""" % ("checked" if split_on else "", "checked" if not split_on else "")
-
-    if split_on:
-        whitelist_note = (
-            '<div class="msg warn" style="margin-bottom:12px">'
-            '当前是分流模式，白名单不参与阻断。这里维护的列表会被保留，'
-            '切回「白名单管控」后立即恢复作用。</div>'
-        )
-    else:
-        whitelist_note = (
-            '<div class="sub" style="margin:-6px 0 12px">'
-            '未在列表中的域名一律返回 0.0.0.0 阻断。修改后需点击「应用」生效。</div>'
-        )
-
-    body = """
-%s
-
-<div class="card">
-  <h2>客户端配置 <span class="tag">autologin · 无需账号密码</span></h2>
-  %s
-  <form method=post action="/clients/new" class="row" style="margin-top:14px">
-    <input type="text" name="name" placeholder="新客户端名称，如 phone / laptop" required>
-    <button class="primary">新建</button>
-  </form>
-  <div class="sub" style="margin:10px 0 0">
-    下载后直接导入 OpenVPN 客户端即可连接，无连接数限制。
-  </div>
-</div>
-
-%s
-
-%s
-
-<div class="card">
-  <h2>域名白名单 <span class="tag">%s</span></h2>
-  %s
-  %s
-  <form method=post action="/whitelist" class="row" style="margin-top:14px">
-    <input type="text" name="domain" placeholder="添加域名，如 example.com（支持一行多个，逗号或空格分隔）">
-    <button class="primary">添加</button>
-  </form>
-  <form method=post action="/apply" style="margin-top:10px">
-    <button>应用配置到 dnsmasq</button>
-  </form>
-</div>
-
-<div class="card">
-  <h2>当前生效配置</h2>
-  <div class="mono" style="color:var(--muted)">
-    DNS 策略: %s · 白名单域名: %d 个 · 自定义规则: %d 条 · 客户端: %d 个<br>
-    上游 DNS: %s · 国内 DNS: %s · VPN 网关: %s
-  </div>
-</div>
-""" % (banner, client_table, mode_card, route_card,
-       "仅放行以下域名" if not split_on else "已停用（分流模式）",
-       whitelist_note, domain_table,
-       "分流" if split_on else "白名单管控",
-       len(domains), len(routes), len(clients),
-       html.escape(cfg["upstream_dns"]), html.escape(cfg.get("cn_dns", "-")),
-       html.escape(cfg["vpn_gateway"]))
+    body = (banner
+            + card_clients(cfg, clients)
+            + card_online(cfg, online)
+            + card_services(cfg)
+            + card_mode(cfg)
+            + card_routes(cfg, probe)
+            + card_whitelist(cfg, domains)
+            + card_security(cfg, plaintext)
+            + card_summary(cfg, domains))
     return page("管理面板", body)
+
+
+def token_page(name, token):
+    url = "/d/%s" % token
+    body = f"""
+<div class="card" style="max-width:560px;margin:40px auto">
+  <h2>一次性下载链接</h2>
+  <div class="msg ok">{html.escape(name)}.ovpn 的临时链接已生成</div>
+  <div class="mono" style="background:#fbfcfd;border:1px solid var(--line);border-radius:8px;
+  padding:12px;margin-bottom:10px;word-break:break-all"><a href="{url}">{url}</a></div>
+  <div class="hint">{TOKEN_TTL // 60} 分钟内有效，下载一次后立即失效。
+  可以直接发给对方，不用把面板密码告诉他。</div>
+  <div style="margin-top:16px"><a class="btn" href="/">返回面板</a></div>
+</div>"""
+    return page("一次性链接", body)
+
+
+def audit_page(cfg, rows):
+    content = "\n".join(html.escape(r) for r in rows) if rows else "（暂无记录）"
+    body = f"""
+<div class="card">
+  <h2>操作审计 <span class="tag">最近 {len(rows)} 条</span></h2>
+  <pre class="mono">{content}</pre>
+  <div class="hint">格式：时间 · 来源 IP · 操作 · 详情。
+  记录登录、下载、新建/吊销、规则变更、服务重启等。</div>
+</div>
+<div style="margin-top:4px"><a class="btn" href="/">返回面板</a></div>"""
+    return page("审计日志", body)
 
 
 # ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
-    server_version = "OpenVPNPanel/1.0"
-    cfg = None
+    server_version = "OpenVPNPanel/2.0"
 
     # ---- 工具 ----
     def log_message(self, fmt, *args):
@@ -590,7 +1064,6 @@ class Handler(BaseHTTPRequestHandler):
         if until and until > time.time():
             return int(until - time.time())
         if until:
-            # 锁定期已过，清零重新计数
             _fails.pop(self.client_ip(), None)
         return 0
 
@@ -632,6 +1105,16 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def send_bytes(self, data, ctype, filename=None, code=200):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if filename:
+            self.send_header("Content-Disposition", 'attachment; filename="%s"' % filename)
+        self.end_headers()
+        self.wfile.write(data)
+
     def redirect(self, to, headers=None):
         self.send_response(303)
         self.send_header("Location", to)
@@ -641,22 +1124,51 @@ class Handler(BaseHTTPRequestHandler):
 
     def read_form(self):
         n = int(self.headers.get("Content-Length") or 0)
-        if n <= 0 or n > 64 * 1024:
+        if n <= 0 or n > 256 * 1024:
             return {}
         raw = self.rfile.read(n).decode("utf-8", "replace")
         return {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
 
-    # ---- 路由 ----
+    def go(self, key, text):
+        self.redirect("/?%s=%s" % (key, urllib.parse.quote(text)))
+
+    # ---- GET ----
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
-        cfg = self.cfg
+        cfg = CFG
 
         if path == "/health":
             self.send_html("ok")
             return
 
         if path == "/login":
-            self.send_html(login_page())
+            self.send_html(login_page(need_totp=bool(cfg.get("totp_secret"))))
+            return
+
+        # 一次性下载链接：令牌本身就是凭证，不需要登录
+        if path.startswith("/d/"):
+            token = path[len("/d/"):]
+            rec = _dl_tokens.pop(token, None)
+            if not rec:
+                self.send_html(page("链接失效",
+                                    '<div class="msg err">链接不存在、已使用或已过期。</div>'), 404)
+                return
+            name, exp = rec
+            if exp < time.time():
+                self.send_html(page("链接失效",
+                                    '<div class="msg err">链接已过期。</div>'), 410)
+                return
+            if not CLIENT_NAME_RE.match(name):
+                self.send_html(page("错误", '<div class="msg err">名称不合法</div>'), 400)
+                return
+            fp = os.path.join(cfg["clients_dir"], name + ".ovpn")
+            if not os.path.isfile(fp):
+                self.send_html(page("错误", '<div class="msg err">配置不存在</div>'), 404)
+                return
+            with open(fp, "rb") as f:
+                data = f.read()
+            audit(cfg, self.client_ip(), "download-token", name)
+            self.send_bytes(data, "application/x-openvpn-profile", "%s.ovpn" % name)
             return
 
         if path == "/logout":
@@ -670,7 +1182,8 @@ class Handler(BaseHTTPRequestHandler):
                         _sessions.pop(m.value, None)
                 except Exception:  # noqa: BLE001
                     pass
-            self.redirect("/login", [("Set-Cookie", "sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")])
+            self.redirect("/login", [("Set-Cookie",
+                                      "sid=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict")])
             return
 
         if not self.authed():
@@ -684,7 +1197,24 @@ class Handler(BaseHTTPRequestHandler):
                 msg=(qs.get("msg") or [""])[0],
                 err=(qs.get("err") or [""])[0],
                 warn=(qs.get("warn") or [""])[0],
+                probe=(qs.get("probe") or [""])[0],
             ))
+            return
+
+        if path == "/audit":
+            self.send_html(audit_page(cfg, read_audit(cfg, 200)))
+            return
+
+        if path == "/backup":
+            try:
+                data = make_backup(cfg)
+            except Exception as e:  # noqa: BLE001
+                self.send_html(page("错误", '<div class="msg err">打包失败: %s</div>'
+                                    % html.escape(str(e))), 500)
+                return
+            audit(cfg, self.client_ip(), "backup", "%d bytes" % len(data))
+            self.send_bytes(data, "application/gzip",
+                            "openvpn-panel-backup-%s.tar.gz" % time.strftime("%Y%m%d-%H%M%S"))
             return
 
         if path.startswith("/download/"):
@@ -698,37 +1228,43 @@ class Handler(BaseHTTPRequestHandler):
                 return
             with open(fp, "rb") as f:
                 data = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/x-openvpn-profile")
-            self.send_header("Content-Disposition", 'attachment; filename="%s.ovpn"' % name)
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            audit(cfg, self.client_ip(), "download", name)
+            self.send_bytes(data, "application/x-openvpn-profile", "%s.ovpn" % name)
             return
 
         self.send_html(page("未找到", '<div class="msg err">页面不存在</div>'), 404)
 
+    # ---- POST ----
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
-        cfg = self.cfg
+        cfg = CFG
 
         if path == "/login":
             locked = self.is_locked()
             if locked:
-                self.send_html(login_page("尝试过于频繁，请 %d 秒后再试" % locked), 429)
+                self.send_html(login_page("尝试过于频繁，请 %d 秒后再试" % locked,
+                                          bool(cfg.get("totp_secret"))), 429)
                 return
             form = self.read_form()
-            if verify_password(cfg, form.get("password", "")):
-                _fails.pop(self.client_ip(), None)
-                token = secrets.token_urlsafe(32)
-                _sessions[token] = time.time() + SESSION_TTL
-                self.redirect("/", [
-                    ("Set-Cookie", "sid=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d"
-                     % (token, SESSION_TTL)),
-                ])
-            else:
+            if not verify_password(cfg, form.get("password", "")):
                 self.note_fail()
-                self.send_html(login_page("密码错误"), 401)
+                audit(cfg, self.client_ip(), "login-fail", "密码错误")
+                self.send_html(login_page("密码错误", bool(cfg.get("totp_secret"))), 401)
+                return
+            if cfg.get("totp_secret") and not totp_verify(cfg["totp_secret"],
+                                                          form.get("code", "")):
+                self.note_fail()
+                audit(cfg, self.client_ip(), "login-fail", "动态码错误")
+                self.send_html(login_page("动态验证码错误", True), 401)
+                return
+            _fails.pop(self.client_ip(), None)
+            token = secrets.token_urlsafe(32)
+            _sessions[token] = time.time() + SESSION_TTL
+            audit(cfg, self.client_ip(), "login", "成功")
+            self.redirect("/", [
+                ("Set-Cookie", "sid=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=%d"
+                 % (token, SESSION_TTL)),
+            ])
             return
 
         if not self.authed():
@@ -736,76 +1272,64 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         form = self.read_form()
+        ip = self.client_ip()
 
+        # ---------- 客户端 ----------
+        if path == "/clients/new":
+            name = form.get("name", "").strip()
+            if not CLIENT_NAME_RE.match(name):
+                self.go("err", "名称只能包含字母数字下划线短横线")
+                return
+            ok, out = create_client(cfg, name)
+            audit(cfg, ip, "client-new", "%s -> %s" % (name, "ok" if ok else out[-80:]))
+            self.go("msg" if ok else "err",
+                    "客户端 %s 已创建" % name if ok else "创建失败: " + out)
+            return
+
+        if path == "/clients/revoke":
+            name = form.get("name", "").strip()
+            if not CLIENT_NAME_RE.match(name):
+                self.go("err", "名称不合法")
+                return
+            ok, out = revoke_client(cfg, name)
+            audit(cfg, ip, "client-revoke", "%s -> %s" % (name, "ok" if ok else out[-80:]))
+            self.go("msg" if ok else "err",
+                    "客户端 %s 已吊销，配置已删除" % name if ok else "吊销失败: " + out)
+            return
+
+        if path == "/download-token":
+            name = form.get("name", "").strip()
+            if not CLIENT_NAME_RE.match(name):
+                self.go("err", "名称不合法")
+                return
+            token = secrets.token_urlsafe(24)
+            _dl_tokens[token] = (name, time.time() + TOKEN_TTL)
+            audit(cfg, ip, "token-issue", name)
+            self.send_html(token_page(name, token))
+            return
+
+        # ---------- DNS 策略 ----------
         if path == "/mode":
             m = form.get("mode", "")
             if m not in ("split", "whitelist"):
-                self.redirect("/?err=" + urllib.parse.quote("策略值不合法"))
+                self.go("err", "策略值不合法")
                 return
             cfg["dns_mode"] = m
             save_config(cfg)
             ok, out = apply_dnsmasq(cfg, read_whitelist(cfg))
             label = "分流" if m == "split" else "白名单管控"
+            audit(cfg, ip, "dns-mode", "%s -> %s" % (m, "ok" if ok else out[:80]))
             if ok:
-                self.redirect("/?msg=" + urllib.parse.quote("已切换为「%s」并生效" % label))
+                self.go("msg", "已切换为「%s」并生效" % label)
             else:
-                self.redirect("/?err=" + urllib.parse.quote(
-                    "已切换为「%s」，但 dnsmasq 重载失败: %s" % (label, out)))
+                self.go("err", "已切换为「%s」，但 dnsmasq 重载失败: %s" % (label, out))
             return
 
-        if path == "/routes/add":
-            target = form.get("target", "").strip().lower()
-            via = "vpn" if form.get("via") == "vpn" else "direct"
-            if not target:
-                self.redirect("/?err=" + urllib.parse.quote("请输入域名或 IP"))
-                return
-            kind, val = resolve_target(target)
-            if kind is None:
-                self.redirect("/?err=" + urllib.parse.quote(
-                    "无法添加 %s：%s" % (target, val)))
-                return
-            routes = [e for e in cfg.get("routes", []) if e.get("target") != target]
-            routes.append({"target": target, "via": via, "ips": val, "kind": kind})
-            cfg["routes"] = routes
-            save_config(cfg)
-            write_routes_file(cfg)
-            ok, out = regenerate_clients(cfg)
-            key = "msg" if ok else "err"
-            self.redirect("/?%s=%s" % (key, urllib.parse.quote(
-                "%s %s → %s。%s" % (target, "走 VPN" if via == "vpn" else "直连",
-                                    ", ".join(val[:4]) + ("…" if len(val) > 4 else ""), out))))
-            return
-
-        if path == "/routes/delete":
-            target = form.get("target", "").strip().lower()
-            cfg["routes"] = [e for e in cfg.get("routes", []) if e.get("target") != target]
-            save_config(cfg)
-            write_routes_file(cfg)
-            ok, out = regenerate_clients(cfg)
-            key = "msg" if ok else "err"
-            self.redirect("/?%s=%s" % (key, urllib.parse.quote(
-                "已移除 %s。%s" % (target, out))))
-            return
-
-        if path == "/routes/apply":
-            # 重新解析所有域名（CDN 的 IP 会变），再整体重新生成
-            bad = []
-            for e in cfg.get("routes", []):
-                kind, val = resolve_target(e["target"])
-                if kind is None:
-                    bad.append("%s（%s）" % (e["target"], val))
-                else:
-                    e["ips"] = val
-            save_config(cfg)
-            n = write_routes_file(cfg)
-            ok, out = regenerate_clients(cfg)
-            if bad:
-                self.redirect("/?err=" + urllib.parse.quote(
-                    "部分域名解析失败: %s" % "、".join(bad)))
-                return
-            key = "msg" if ok else "err"
-            self.redirect("/?%s=%s" % (key, urllib.parse.quote(
-                "已刷新 %d 条规则（%d 个 IP）。%s" % (len(cfg.get("routes", [])), n, out))))
+        if path == "/apply":
+            ok, out = apply_dnsmasq(cfg, read_whitelist(cfg))
+            audit(cfg, ip, "dns-apply", "ok" if ok else out[:80])
+            self.go("msg" if ok else "err",
+                    "配置已应用到 dnsmasq" if ok else "应用失败: " + out)
             return
 
         if path == "/whitelist":
@@ -823,7 +1347,9 @@ class Handler(BaseHTTPRequestHandler):
                     domains.append(p)
                     added += 1
             write_whitelist(cfg, sorted(domains))
-            q = "msg=%s" % urllib.parse.quote("已添加 %d 个域名，记得点「应用」" % added) if added else ""
+            audit(cfg, ip, "whitelist-add", "added=%d bad=%s" % (added, ",".join(bad)))
+            q = ("msg=%s" % urllib.parse.quote("已添加 %d 个域名，记得点「应用」" % added)
+                 if added else "")
             if bad:
                 q += "&err=" + urllib.parse.quote("格式不合法已忽略: " + ", ".join(bad))
             self.redirect("/?" + q if q else "/")
@@ -831,42 +1357,197 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/whitelist/delete":
             d = form.get("domain", "").strip().lower()
-            domains = [x for x in read_whitelist(cfg) if x != d]
-            write_whitelist(cfg, domains)
-            self.redirect("/?msg=" + urllib.parse.quote("已移除 %s，记得点「应用」" % d))
+            write_whitelist(cfg, [x for x in read_whitelist(cfg) if x != d])
+            audit(cfg, ip, "whitelist-del", d)
+            self.go("msg", "已移除 %s，记得点「应用」" % d)
             return
 
-        if path == "/apply":
-            ok, out = apply_dnsmasq(cfg, read_whitelist(cfg))
-            if ok:
-                self.redirect("/?msg=" + urllib.parse.quote("配置已应用到 dnsmasq"))
-            else:
-                self.redirect("/?err=" + urllib.parse.quote("应用失败: " + out))
-            return
-
-        if path == "/clients/new":
-            name = form.get("name", "").strip()
-            if not CLIENT_NAME_RE.match(name):
-                self.redirect("/?err=" + urllib.parse.quote("名称只能包含字母数字下划线短横线"))
+        # ---------- 代理范围 ----------
+        if path == "/routes/add":
+            target = form.get("target", "").strip().lower()
+            via = "vpn" if form.get("via") == "vpn" else "direct"
+            if not target:
+                self.go("err", "请输入域名或 IP")
                 return
-            ok, out = create_client(cfg, name)
-            if ok:
-                self.redirect("/?msg=" + urllib.parse.quote("客户端 %s 已创建" % name))
+            kind, val = resolve_target(target)
+            if kind is None:
+                self.go("err", "无法添加 %s：%s" % (target, val))
+                return
+            routes = [e for e in cfg.get("routes", []) if e.get("target") != target]
+            routes.append({"target": target, "via": via, "ips": val, "kind": kind})
+            cfg["routes"] = routes
+            save_config(cfg)
+            write_routes_file(cfg)
+            ok, out = regenerate_clients(cfg)
+            audit(cfg, ip, "route-add", "%s %s -> %s" % (target, via, ",".join(val)))
+            self.go("msg" if ok else "err",
+                    "%s %s → %s。%s" % (target, "走 VPN" if via == "vpn" else "直连",
+                                        ", ".join(val[:4]) + ("…" if len(val) > 4 else ""), out))
+            return
+
+        if path == "/routes/import":
+            text = form.get("lines", "")
+            default_via = "vpn" if form.get("default_via") == "vpn" else "direct"
+            routes = {e["target"]: e for e in cfg.get("routes", [])}
+            ok_n, bad = 0, []
+            for line in text.splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                bits = line.split()
+                target = bits[0].lower()
+                via = default_via
+                if len(bits) > 1:
+                    word = bits[1].lower()
+                    if word in ("vpn", "via"):
+                        via = "vpn"
+                    elif word in ("direct", "bypass"):
+                        via = "direct"
+                kind, val = resolve_target(target)
+                if kind is None:
+                    bad.append("%s（%s）" % (target, val))
+                    continue
+                routes[target] = {"target": target, "via": via, "ips": val, "kind": kind}
+                ok_n += 1
+            cfg["routes"] = list(routes.values())
+            save_config(cfg)
+            write_routes_file(cfg)
+            ok, out = regenerate_clients(cfg)
+            audit(cfg, ip, "route-import", "ok=%d bad=%d" % (ok_n, len(bad)))
+            if bad:
+                self.go("err", "导入 %d 条，%d 条失败: %s"
+                        % (ok_n, len(bad), "、".join(bad[:5])))
             else:
-                self.redirect("/?err=" + urllib.parse.quote("创建失败: " + out))
+                self.go("msg" if ok else "err", "导入 %d 条。%s" % (ok_n, out))
+            return
+
+        if path == "/routes/delete":
+            target = form.get("target", "").strip().lower()
+            cfg["routes"] = [e for e in cfg.get("routes", []) if e.get("target") != target]
+            save_config(cfg)
+            write_routes_file(cfg)
+            ok, out = regenerate_clients(cfg)
+            audit(cfg, ip, "route-del", target)
+            self.go("msg" if ok else "err", "已移除 %s。%s" % (target, out))
+            return
+
+        if path == "/routes/apply":
+            bad = []
+            for e in cfg.get("routes", []):
+                kind, val = resolve_target(e["target"])
+                if kind is None:
+                    bad.append("%s（%s）" % (e["target"], val))
+                else:
+                    e["ips"] = val
+            save_config(cfg)
+            n = write_routes_file(cfg)
+            ok, out = regenerate_clients(cfg)
+            audit(cfg, ip, "route-refresh", "n=%d bad=%d" % (n, len(bad)))
+            if bad:
+                self.go("err", "部分域名解析失败: " + "、".join(bad))
+                return
+            self.go("msg" if ok else "err",
+                    "已刷新 %d 条规则（%d 个 IP）。%s" % (len(cfg.get("routes", [])), n, out))
+            return
+
+        if path == "/routes/test":
+            target = form.get("target", "").strip()
+            if not target:
+                self.go("err", "请输入要测试的域名或 IP")
+                return
+            self.redirect("/?probe=" + urllib.parse.quote(target))
+            return
+
+        # ---------- 运维 ----------
+        if path == "/services/restart":
+            name = form.get("name", "").strip()
+            ok, out = restart_service(cfg, name)
+            audit(cfg, ip, "service-restart", "%s -> %s" % (name, out[:80]))
+            self.go("msg" if ok else "err",
+                    "%s 已重启" % name if ok else "%s 重启失败: %s" % (name, out))
+            return
+
+        # ---------- 二次验证 ----------
+        if path == "/totp/start":
+            cfg["totp_pending"] = new_totp_secret()
+            save_config(cfg)
+            audit(cfg, ip, "totp-start", "")
+            self.go("msg", "请用身份验证器添加下方密钥，再输入动态码完成绑定")
+            return
+
+        if path == "/totp/enable":
+            pending = cfg.get("totp_pending", "")
+            if not pending:
+                self.go("err", "没有待绑定的密钥，请重新点击开启")
+                return
+            if not totp_verify(pending, form.get("code", "")):
+                self.go("err", "动态码不正确，请确认手机时间是否准确后重试")
+                return
+            cfg["totp_secret"] = pending
+            cfg["totp_pending"] = ""
+            save_config(cfg)
+            audit(cfg, ip, "totp-enable", "")
+            self.go("msg", "二次验证已开启，下次登录需要输入动态码")
+            return
+
+        if path == "/totp/cancel":
+            cfg["totp_pending"] = ""
+            save_config(cfg)
+            self.go("msg", "已取消绑定")
+            return
+
+        if path == "/totp/disable":
+            if not verify_password(cfg, form.get("password", "")):
+                self.go("err", "密码错误，未关闭二次验证")
+                return
+            cfg["totp_secret"] = ""
+            cfg["totp_pending"] = ""
+            save_config(cfg)
+            audit(cfg, ip, "totp-disable", "")
+            self.go("msg", "二次验证已关闭")
             return
 
         self.send_html(page("未找到", '<div class="msg err">页面不存在</div>'), 404)
 
 
+# ---------------------------------------------------------------------------
+# 后台任务：定期重新解析 CDN IP
+# ---------------------------------------------------------------------------
+def auto_refresh_loop():
+    hours = int(CFG.get("auto_refresh_hours") or 0)
+    if hours <= 0:
+        return
+    while True:
+        time.sleep(hours * 3600)
+        try:
+            cfg = load_config()
+            changed = 0
+            for e in cfg.get("routes", []):
+                kind, val = resolve_target(e["target"])
+                if kind and val != e.get("ips"):
+                    e["ips"] = val
+                    changed += 1
+            if changed:
+                save_config(cfg)
+                write_routes_file(cfg)
+                regenerate_clients(cfg)
+                audit(cfg, "cron", "auto-refresh", "%d 条规则 IP 有变化" % changed)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
 USAGE = """OpenVPN 管理面板
 
 用法:
   openvpn-panel.py                    启动 Web 面板
-  openvpn-panel.py --apply            重新生成 dnsmasq 配置并重载（等价于点「应用」）
+  openvpn-panel.py --apply            重新生成 dnsmasq 配置并重载
   openvpn-panel.py --set-password 新密码
-                                      重置面板登录密码
+  openvpn-panel.py --totp-reset       清除二次验证（手机丢失时救急）
   openvpn-panel.py --status           查看当前配置概览
+  openvpn-panel.py --audit [N]        查看最近 N 条审计（默认 50）
   openvpn-panel.py -h                 显示本帮助
 
 配置文件: %s（可用环境变量 PANEL_CONFIG 覆盖）
@@ -894,21 +1575,34 @@ def cli_set_password(newpass):
     return 0
 
 
+def cli_totp_reset():
+    cfg = load_config()
+    cfg["totp_secret"] = ""
+    cfg["totp_pending"] = ""
+    save_config(cfg)
+    print("✅ 已清除二次验证，重启面板后生效")
+    return 0
+
+
 def cli_status():
     cfg = load_config()
     domains = read_whitelist(cfg)
     clients = list_clients(cfg)
+    online = parse_status(cfg)
     print("配置文件 : %s" % CONFIG_PATH)
     print("监听地址 : %s:%s" % (cfg["bind"], cfg["port"]))
+    print("传输加密 : %s" % ("HTTPS" if cfg.get("tls_cert") else "HTTP（明文）"))
     print("DNS 策略 : %s" % ("分流（不阻断）" if cfg.get("dns_mode") == "split"
                              else "白名单管控"))
-    print("客户端目录: %s（%d 个配置）" % (cfg["clients_dir"], len(clients)))
-    print("白名单   : %s（%d 个域名）" % (cfg["whitelist_file"], len(domains)))
-    for d in domains:
-        print("           - %s" % d)
-    print("dnsmasq  : %s" % cfg["dnsmasq_conf"])
-    print("上游 DNS : %s" % cfg["upstream_dns"])
-    print("VPN 网关 : %s" % cfg["vpn_gateway"])
+    print("二次验证 : %s" % ("已开启" if cfg.get("totp_secret") else "未开启"))
+    print("分流模式 : %s" % read_split_mode(cfg))
+    print("客户端   : %d 个" % len(clients))
+    for c in clients:
+        print("           - %s (%s)" % (c["name"], c["mtime"]))
+    print("在线连接 : %s" % ("未知（读不到状态文件）" if online is None else "%d 个" % len(online)))
+    for r in (online or []):
+        print("           - %s %s %s" % (r["name"], r["vip"], r["real"]))
+    print("白名单   : %d 个域名" % len(domains))
     routes = cfg.get("routes", [])
     print("自定义规则: %d 条（%s）" % (len(routes), cfg["routes_file"]))
     for e in routes:
@@ -917,7 +1611,15 @@ def cli_status():
     return 0
 
 
+def cli_audit(n=50):
+    cfg = load_config()
+    for line in read_audit(cfg, n):
+        print(line)
+    return 0
+
+
 def main():
+    global CFG
     args = sys.argv[1:]
     if args and args[0] in ("-h", "--help"):
         print(USAGE, end="")
@@ -929,28 +1631,34 @@ def main():
             print("用法: openvpn-panel.py --set-password 新密码", file=sys.stderr)
             sys.exit(2)
         sys.exit(cli_set_password(args[1]))
+    if args and args[0] == "--totp-reset":
+        sys.exit(cli_totp_reset())
     if args and args[0] == "--status":
         sys.exit(cli_status())
+    if args and args[0] == "--audit":
+        n = int(args[1]) if len(args) > 1 and args[1].isdigit() else 50
+        sys.exit(cli_audit(n))
 
-    cfg = load_config()
-    Handler.cfg = cfg
+    CFG = load_config()
 
-    if not cfg.get("password_hash"):
+    if not CFG.get("password_hash"):
         print("❌ 配置里缺少 password_hash，请先运行安装脚本设置密码", file=sys.stderr)
         sys.exit(1)
 
-    host = cfg["bind"]
-    port = int(cfg["port"])
+    host = CFG["bind"]
+    port = int(CFG["port"])
     httpd = ThreadingHTTPServer((host, port), Handler)
 
     scheme = "http"
-    if cfg.get("tls_cert") and cfg.get("tls_key"):
+    if CFG.get("tls_cert") and CFG.get("tls_key"):
         import ssl
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        ctx.load_cert_chain(cfg["tls_cert"], cfg["tls_key"])
+        ctx.load_cert_chain(CFG["tls_cert"], CFG["tls_key"])
         httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
         scheme = "https"
+
+    threading.Thread(target=auto_refresh_loop, daemon=True).start()
 
     print("OpenVPN 管理面板已启动: %s://%s:%d" % (scheme, host, port), flush=True)
     try:
