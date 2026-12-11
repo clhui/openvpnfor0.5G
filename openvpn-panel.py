@@ -454,6 +454,9 @@ def list_clients(cfg):
         except OSError:
             continue
         cname = name[:-5]
+        # 派生配置（shared-100 / shared-phone）没有自己的证书，不当作客户端列出来
+        if cname.startswith("shared-"):
+            continue
         ts, left = cert_expiry(cfg, cname)
         out.append({
             "name": cname,
@@ -506,6 +509,28 @@ def make_shared(cfg, days=None, nopass=False):
 
 def revoke_client(cfg, name):
     return _run_ce(cfg, ["revoke", name], timeout=120)
+
+
+def make_full_profile(cfg, max_kb=0):
+    """把国内网段写进客户端配置本身（桌面 C 客户端用；OpenVPN Connect 装不进）"""
+    src = os.path.join(cfg["clients_dir"], "shared.ovpn")
+    if not os.path.isfile(src):
+        return False, "先生成共享配置，全量版是在它基础上改的"
+    script = cfg.get("full_profile_script", "/usr/local/sbin/build_full_profile.py")
+    if not os.path.isfile(script):
+        return False, "服务器上没有 %s，请重新部署面板" % script
+    out = os.path.join(cfg["clients_dir"], "shared-100.ovpn")
+    args = [sys.executable, script, src, out, cfg["cn_cidr_file"]]
+    if max_kb:
+        args.append("--max-kb=%d" % max_kb)
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
+    out_text = (proc.stdout + proc.stderr).strip()
+    if proc.returncode != 0:
+        return False, out_text[-400:]
+    return True, out_text[-400:]
 
 
 def set_client_password(cfg, name, password):
@@ -1496,6 +1521,7 @@ def card_clients(cfg, clients):
                      '没设密码的客户端会连不上，开启前先把密码设好。')
 
     has_shared = os.path.isfile(os.path.join(cfg["clients_dir"], "shared.ovpn"))
+    has_full = os.path.isfile(os.path.join(cfg["clients_dir"], "shared-100.ovpn"))
     shared_hint = ("一份文件装到所有设备，多台同时在线不会互相顶掉。"
                    + ("连接时用户名密码填自己的账号（面板上设过密码的任一账号）。"
                       if auth_on else "导入即可连，不需要账号密码。"))
@@ -1507,12 +1533,28 @@ def card_clients(cfg, clients):
         '<div class="hint" style="margin:0 0 8px">%s</div>'
         '<div class="row">%s'
         '<form method=post action="/clients/shared">'
+        '<label class="hint" style="display:flex;align-items:center;gap:6px;margin:0 8px 0 0">'
+        '<input type="checkbox" name="nopass" value="1">免密版</label>'
         '<button class="primary">%s</button></form>'
+        '</div>'
+        '<div class="hint" style="margin:12px 0 6px">'
+        '<b>100%% 全量版</b>：把国内网段写进配置文件本身（约 330KB / 7456 条），'
+        '握手只发 1 条 PUSH_REPLY，弱网也不卡。'
+        '<b>只有 OpenVPN GUI / Tunnelblick / NetworkManager 能导入</b>——'
+        'OpenVPN Connect（含 Windows 桌面版）会报 '
+        '<code>profile is too large</code>，它只吃上面那份 2.8KB 的标准版。'
+        '</div>'
+        '<div class="row">%s'
+        '<form method=post action="/clients/full">'
+        '<button>%s</button></form>'
         '</div></div>'
         % (shared_hint,
            ('<a class="btn" href="/download/shared">下载共享配置</a>'
             if has_shared else ''),
-           "重新生成共享配置" if has_shared else "生成共享配置"))
+           "重新生成共享配置" if has_shared else "生成共享配置",
+           ('<a class="btn" href="/download/shared-100">下载 100% 全量版</a>'
+            if has_full else ''),
+           "重新生成全量版" if has_full else "生成 100% 全量版"))
 
     return (
         '<div class="card">'
@@ -1689,36 +1731,99 @@ def card_routes(cfg, probe=""):
 """
 
 
-def precision_choices():
-    """精度选项：(值, 名称, 说明)"""
+PUSH_LIMIT = 786432  # ovpn3 ProfileParseLimits::MAX_PUSH_SIZE
+
+
+def push_profile_stats(cfg):
+    """各精度下服务端要推送多少（按 ovpn3 的 OptionList 计费：文本 + 选项 64 + 每 token 16）"""
+    nets = []
+    try:
+        with open(cfg["cn_cidr_file"], "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "/" not in line:
+                    continue
+                try:
+                    nets.append(ipaddress.ip_network(line, strict=False))
+                except ValueError:
+                    continue
+    except OSError:
+        return {}
+    total = sum(n.num_addresses for n in nets) or 1
+
+    def cost(n):
+        return len("route %s %s" % (n.network_address, n.netmask)) + 64 + 4 * 16
+
+    out = {}
+    for prefix in (0, 12, 16, 20, 21, 22, 23, 24):
+        sub = nets if prefix == 0 else [n for n in nets if n.prefixlen <= prefix]
+        size = sum(cost(n) for n in sub)
+        out[prefix] = {
+            "count": len(sub),
+            "kb": size / 1024.0,
+            "cover": sum(n.num_addresses for n in sub) / total * 100.0,
+            "ok": size <= PUSH_LIMIT,
+        }
+    return out
+
+
+def precision_choices(cfg):
+    """精度选项：(值, 名称, 说明)。条数与推送体积按当前清单实时算"""
+    stats = push_profile_stats(cfg)
+
+    def fmt(prefix, name, note):
+        s = stats.get(prefix)
+        if not s:
+            return (prefix, name, note)
+        desc = "%d 条 · 推送 %.0fKB · 覆盖 %.2f%%" % (s["count"], s["kb"], s["cover"])
+        if not s["ok"]:
+            desc += " · 超 768KB 推送上限"
+        if note:
+            desc += "；" + note
+        return (prefix, name, desc)
+
     return [
-        (0, "100%（完整清单）", "不裁剪，国内段一条不落；下发体积最大，连接时多花几秒"),
-        (24, "/24 及更粗", "只丢 /25 以下的碎片，精度接近 100%"),
-        (20, "/20 及更粗（默认）", "均衡：条数约两千，绝大多数场景够用"),
-        (16, "/16 及更粗", "很省，但小的国内段会被漏掉、误走 VPN"),
-        (12, "/12 及更粗", "最省，只适合只在意「大块国内直连」的场景"),
+        fmt(22, "/22 及更粗（推荐上限）", "精细与稳定的平衡"),
+        fmt(21, "/21 及更粗", "比 /20 略准，推送仍轻"),
+        fmt(20, "/20 及更粗（默认）", "弱网最稳"),
+        fmt(16, "/16 及更粗", "很省，小段会误走 VPN"),
+        fmt(12, "/12 及更粗", "最省，只适合只看大块直连"),
+        fmt(0, "100%（完整清单）", "仅桌面 C 客户端可用"),
     ]
 
 
 def card_precision(cfg):
     cur = read_route_max_prefix(cfg)
+    stats = push_profile_stats(cfg)
     opts = ""
-    for val, name, desc in precision_choices():
+    for val, name, desc in precision_choices(cfg):
         sel = " selected" if val == cur else ""
         opts += ('<option value="%d"%s>%s — %s</option>'
                  % (val, sel, html.escape(name), html.escape(desc)))
+    s = stats.get(cur) or {}
+    if s and not s["ok"]:
+        warn = ('<div class="msg err" style="margin:12px 0 0">'
+                '当前 /%d 要推送 %.0fKB，超过客户端 768KB 上限（MAX_PUSH_SIZE）。'
+                'OpenVPN Connect 会卡在握手阶段——这就是「100% 清单连不上」的原因。'
+                '建议改成 /22（%.0fKB）。</div>'
+                % (cur, s["kb"], (stats.get(22) or {}).get("kb", 0)))
+    else:
+        warn = ""
     return f"""
 <div class="card">
   <h2>分流精度 <span class="tag">{"100%" if cur == 0 else "/%d 及更粗" % cur}</span></h2>
   <div class="hint" style="margin:-6px 0 12px">
-    控制「国内 IP 段」按多粗的网段下发。路由走服务端 push，
-    所以<b>选 100% 也不会撑大客户端配置</b>，只是连接时多传几十 KB。
+    路由由服务端 push 给客户端，<b>不写进客户端配置文件</b>，所以不受 256KB 的 profile 限制；
+    但推送总量有 768KB 上限，超了客户端握手就失败。下面每条都标了实际条数与体积。
   </div>
   <form method=post action="/split/precision" class="row">
     <select name="prefix" style="flex:1">{opts}</select>
     <button class="primary">保存并下发</button>
   </form>
+  {warn}
   <div class="hint">保存后自动重算并重启服务端，客户端不用重新下载配置。</div>
+  <div class="hint">要「路由写死在本地、完全不依赖 push」，用客户端配置卡片里的
+  「生成 100% 全量版」——那是另一个文件，只给桌面 C 客户端用。</div>
 </div>
 """
 
@@ -2445,13 +2550,38 @@ class Handler(BaseHTTPRequestHandler):
 
         # ---------- 客户端 ----------
         if path == "/clients/shared":
-            ok, out = make_shared(cfg)
-            audit(cfg, ip, "client-shared", "ok" if ok else out[-80:])
+            nopass = form.get("nopass") in ("1", "on", "true")
+            ok, out = make_shared(cfg, nopass=nopass)
+            audit(cfg, ip, "client-shared",
+                  "%s %s" % ("nopass" if nopass else "passwd",
+                             "ok" if ok else out[-80:]))
             if not ok:
                 self.go("err", "生成失败: " + out)
                 return
-            self.go("msg", "共享配置已生成：一份 shared.ovpn 可以装到所有设备，"
-                           "同时在线不会互相顶掉。点「下载共享配置」取走。")
+            if nopass:
+                self.go("msg", "共享免密版已生成：导入即可连，不需要账号密码。"
+                               "注意这份文件本身就是通行证，转发出去谁都能用；"
+                               "要单独停用某个人，用带密码的版本。")
+            else:
+                self.go("msg", "共享配置已生成：一份 shared.ovpn 可以装到所有设备，"
+                               "同时在线不会互相顶掉。点「下载共享配置」取走。")
+            return
+
+        if path == "/clients/full":
+            ok, out = make_full_profile(cfg)
+            audit(cfg, ip, "client-full", "ok" if ok else out[-80:])
+            if not ok:
+                self.go("err", "生成 100% 全量版失败: " + out)
+                return
+            try:
+                kb = os.path.getsize(
+                    os.path.join(cfg["clients_dir"], "shared-100.ovpn")) / 1024.0
+            except OSError:
+                kb = 0
+            self.go("msg", "100% 全量版已生成（%.0fKB，7456 条国内网段写进配置）。"
+                           "给 OpenVPN GUI / Tunnelblick 用；"
+                           "OpenVPN Connect 会报 profile is too large，"
+                           "它只能吃 2.8KB 的标准版。" % kb)
             return
 
         if path == "/clients/new":
@@ -2613,9 +2743,14 @@ class Handler(BaseHTTPRequestHandler):
             if not aok:
                 self.go("err", "精度已保存，但下发失败: " + aout)
                 return
+            stat = (push_profile_stats(cfg) or {}).get(int(val) if val.isdigit() else 0) or {}
+            label = "100%（完整清单）" if int(val) == 0 else "/%d 及更粗" % int(val)
+            extra = ""
+            if stat and not stat["ok"]:
+                extra = ("；注意：要推送 %.0fKB，超过客户端 768KB 上限，"
+                         "OpenVPN Connect 会握手失败，桌面 C 客户端不受影响" % stat["kb"])
             self.go("msg", "分流精度已改为 %s，规则已重新下发，"
-                           "客户端不用重新下载配置"
-                    % ("100%（完整清单）" if int(val) == 0 else "/%d 及更粗" % int(val)))
+                           "客户端不用重新下载配置%s" % (label, extra))
             return
 
         if path == "/auth/mode":
