@@ -265,7 +265,9 @@ sudo bash openvpn-ce.sh install --split china-direct --clients phone,laptop
 | `renew <名称> [天数]` | 续期：重新签发证书并重新导出配置（旧配置立即失效） |
 | `passwd <名称> <密码>` | 设置客户端连接密码 |
 | `passwd-del <名称>` | 清除客户端连接密码 |
-| `nopass <名称>` | 单个客户端免密：连接时不弹密码框 |
+| `embed <名称> <密码>` | 把凭据写进配置：文件即登录，不弹登录框 |
+| `embed-off <名称>` | 从配置里移除凭据，恢复弹窗输入 |
+| `nopass <名称>` | 单个客户端免密：完全不要密码，服务端按证书放行 |
 | `nopass-del <名称>` | 取消免密，恢复要求密码 |
 | `nopass-list` | 列出免密客户端 |
 | `auth on\|off` | 开启/关闭用户名密码认证（全局） |
@@ -313,6 +315,36 @@ openvpn-ce.sh nopass-del phone    # 恢复要密码（记得先 passwd 设一个
 
 > ⚠️ 免密意味着**拿到那个 `.ovpn` 文件的人就能连**。给这类配置设短有效期
 > （`renew <名称> 30`），文件外传后立刻 `revoke`。
+
+### 免登录：把凭据写进配置
+
+免密是「不要密码」，免登录是「**密码还在、只是预先写进文件**」——文件本身就能连，
+服务端照旧校验。多数人想要的其实是这个：密码可以随时改，一改旧文件立刻失效。
+
+```bash
+openvpn-ce.sh embed phone 'Zx9Qm2Lp7Rk4'   # 设密码 + 写进 phone.ovpn
+openvpn-ce.sh embed-off phone              # 把凭据从配置里拿掉，恢复弹窗
+```
+
+写进去的是标准的内联块，OpenVPN 2.x 官方支持：
+
+```
+<auth-user-pass>
+phone
+密码
+</auth-user-pass>
+```
+
+几个细节：
+
+- 重新导出配置（`auth on/off`、`renew`、改分流）时会**自动把已有密码带过去**，
+  从旧 `.ovpn` 里读回来，不会因为一次重新生成就丢掉。
+- `passwd <名称> <新密码>` 之后旧配置里的密码就过期了，脚本会提示；
+  要同步就再执行一次 `embed <名称> <新密码>`。
+- 面板客户端那一行的「写入配置（免登录）」按钮做同样的事，列表里显示 `免登录`。
+- OpenVPN Connect（iOS/Android）导入后如果仍然弹一次登录框，输入一次并打开
+  「保存密码」即可，之后不再提示；桌面端（Tunnelblick / OpenVPN GUI / NetworkManager）
+  直接就是免登录。
 
 认证脚本是 `/usr/local/sbin/openvpn-ce-auth.py`，密码用 PBKDF2-SHA256 存在
 `/etc/openvpn/ce-users.conf`（`0640 root:nogroup`——因为 OpenVPN 降权后是以

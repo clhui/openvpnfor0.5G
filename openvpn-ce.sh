@@ -124,7 +124,9 @@ usage() {
   openvpn-ce.sh renew <名称> [天数]  续期：重新签发证书并重新导出配置
   openvpn-ce.sh passwd <名称> <密码>  设置客户端连接密码
   openvpn-ce.sh passwd-del <名称>   清除客户端连接密码
-  openvpn-ce.sh nopass <名称>       设为免密：该配置连接时不用输用户名密码
+  openvpn-ce.sh embed <名称> <密码> 把凭据写进配置：文件即登录，不再弹窗
+  openvpn-ce.sh embed-off <名称>    从配置里移除凭据，恢复弹窗输入
+  openvpn-ce.sh nopass <名称>       设为免密：服务端按证书放行，完全不要密码
   openvpn-ce.sh nopass-del <名称>   取消免密，恢复要求密码
   openvpn-ce.sh nopass-list         列出免密客户端
   openvpn-ce.sh auth on|off         开启/关闭用户名密码认证
@@ -854,6 +856,7 @@ render_extra_routes() {
 build_client() {
   local name="$1"
   local days="${2:-$CLIENT_DAYS}"
+  local embed_pass=""
   [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || die "客户端名称只能包含字母数字下划线短横线，且不超过 32 字符"
   [[ "$days" =~ ^[0-9]+$ ]] && [[ "$days" -ge 1 && "$days" -le 3650 ]] \
     || die "有效期必须是 1-3650 天，收到: ${days}"
@@ -878,15 +881,34 @@ build_client() {
     fi
   fi
 
-  # 开了密码认证、且这个客户端不在免密名单里，配置里才需要 auth-user-pass。
+  # 开了密码认证、且这个客户端不在免密名单里，配置里才需要凭据。
   # 免密客户端不能带这行，否则客户端会弹窗要密码，白白多一步。
+  #
+  # 第三个参数控制「把凭据写进配置」（免登录）：
+  #   不传   沿用旧配置里已有的密码（重新导出时不丢）
+  #   -      强制不写，回到弹窗输入
+  #   <密码> 用这个密码写进 <auth-user-pass> 块
   local auth_line="" auth_desc="仅证书"
   if [[ "$AUTH_MODE" == "on" ]]; then
     if is_nopass "$name"; then
       auth_desc="免密（仅证书）"
     else
-      auth_line="auth-user-pass"
-      auth_desc="用户名密码"
+      if [[ "${3-}" == "-" ]]; then
+        embed_pass=""
+      elif [[ -z "${3-}" ]]; then
+        embed_pass=$(read_embedded_password "$name")
+      else
+        embed_pass="$3"
+      fi
+      if [[ -n "$embed_pass" ]]; then
+        # 用户名固定用客户端名：服务端要求用户名与证书 CN 一致
+        auth_line=$(printf '<auth-user-pass>\n%s\n%s\n</auth-user-pass>' \
+                    "$name" "$embed_pass")
+        auth_desc="凭据已写入配置（免登录）"
+      else
+        auth_line="auth-user-pass"
+        auth_desc="用户名密码"
+      fi
     fi
   fi
 
@@ -990,6 +1012,8 @@ list_clients() {
     local has_pw="未设置"
     if is_nopass "$n"; then
       has_pw="免密"
+    elif is_embedded "$n"; then
+      has_pw="免登录"
     elif [[ -f "$USERS_FILE" ]] && grep -qiE "^${n}:" "$USERS_FILE"; then
       has_pw="已设置"
     fi
@@ -1042,6 +1066,10 @@ set_client_password() {
   if [[ "$AUTH_MODE" != "on" ]]; then
     warn "当前密码认证未开启，这个密码暂时不生效。执行: $0 auth on"
   fi
+  if is_embedded "$name"; then
+    warn "${name}.ovpn 里还写着旧密码，改完就连不上了"
+    warn "   要同步更新: $0 embed ${name} <新密码>；不想写死就用: $0 embed-off ${name}"
+  fi
 }
 
 clear_client_password() {
@@ -1049,6 +1077,44 @@ clear_client_password() {
   [[ -f "$AUTH_SCRIPT" ]] || die "认证脚本不存在"
   python3 "$AUTH_SCRIPT" del "$name" >/dev/null || die "删除密码失败"
   log "✅ 已清除 ${name} 的连接密码"
+}
+
+# 把密码写进配置文件（免登录）：服务端照旧校验，但客户端不用输
+#
+# 和「免密」的区别：免密是服务端按证书 CN 放行、完全不看密码；
+# 这里是凭据照常校验，只是预先写进 .ovpn。改密码后旧文件立刻失效。
+embed_client_password() {
+  local name="$1" pass="$2"
+  local pki="${EASYRSA_DIR}/pki"
+  command -v python3 >/dev/null 2>&1 || die "需要 python3 才能设置密码"
+  [[ -f "${pki}/issued/${name}.crt" ]] || die "没有这个客户端: ${name}（可能已被吊销）"
+  [[ -n "$pass" ]] || die "密码不能为空"
+  [[ ${#pass} -ge 6 ]] || die "密码至少 6 位"
+
+  [[ -f "$AUTH_SCRIPT" ]] || write_auth_script
+  python3 "$AUTH_SCRIPT" set "$name" "$pass" >/dev/null || die "写入密码失败"
+  # 免密和「写死凭据」互斥，同一客户端只留一种
+  python3 "$AUTH_SCRIPT" nopass-del "$name" >/dev/null 2>&1 || true
+
+  build_client "$name" "" "$pass" >/dev/null || die "重新导出配置失败"
+
+  log "✅ ${name} 的凭据已写进配置：连接时不用再输用户名密码"
+  log "   用户名 ${name}，密码就是刚设的那个"
+  log "   配置: ${CLIENT_DIR}/${name}.ovpn"
+  if [[ "$AUTH_MODE" != "on" ]]; then
+    warn "密码认证当前是关的，这个密码不会被校验。执行: $0 auth on"
+  fi
+  log "   ⚠ 拿到这个文件的人就能连。建议设短有效期: $0 renew ${name} 30"
+}
+
+# 把凭据从配置里拿掉，恢复成连接时弹窗输入（密码本身仍保留在服务端）
+clear_embedded_password() {
+  local name="$1"
+  local pki="${EASYRSA_DIR}/pki"
+  [[ -f "${pki}/issued/${name}.crt" ]] || die "没有这个客户端: ${name}（可能已被吊销）"
+  is_embedded "$name" || { log "${name} 的配置里本来就没有凭据"; return 0; }
+  build_client "$name" "" "-" >/dev/null || die "重新导出配置失败"
+  log "✅ 已从 ${name}.ovpn 里移除凭据，连接时会重新弹窗要用户名密码"
 }
 
 # 把某个客户端设为免密：加进名单 + 重新导出它的配置（去掉 auth-user-pass）
@@ -1139,6 +1205,23 @@ set_auth_mode() {
   else
     log "✅ 已关闭用户名密码认证，回到仅证书认证"
   fi
+}
+
+# 从已有的 .ovpn 里取出写进配置的密码（没有就输出空）
+# 重新导出配置时靠它把凭据带上，否则用户白丢一次
+read_embedded_password() {
+  local f="${CLIENT_DIR}/${1}.ovpn"
+  [[ -f "$f" ]] || return 0
+  awk '
+    /^<auth-user-pass>/ { inb = 1; ln = 0; next }
+    /^<\/auth-user-pass>/ { inb = 0; next }
+    inb { ln++; if (ln == 2) { print; exit } }
+  ' "$f" 2>/dev/null
+}
+
+# 配置里是否已经写死了凭据（免登录）
+is_embedded() {
+  [[ -n "$(read_embedded_password "$1")" ]]
 }
 
 # 该客户端是否在免密名单里（大小写不敏感，整行匹配）
@@ -1345,6 +1428,10 @@ main() {
                  set_client_password "$1" "$2" ;;
     passwd-del)  load_state; [[ $# -ge 1 ]] || die "用法: passwd-del <名称>"
                  clear_client_password "$1" ;;
+    embed)       load_state; [[ $# -ge 2 ]] || die "用法: embed <名称> <密码>"
+                 embed_client_password "$1" "$2" ;;
+    embed-off)   load_state; [[ $# -ge 1 ]] || die "用法: embed-off <名称>"
+                 clear_embedded_password "$1" ;;
     nopass)      load_state; [[ $# -ge 1 ]] || die "用法: nopass <名称>"
                  set_client_nopass "$1" ;;
     nopass-del)  load_state; [[ $# -ge 1 ]] || die "用法: nopass-del <名称>"

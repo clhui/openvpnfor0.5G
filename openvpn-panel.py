@@ -403,6 +403,19 @@ def read_nopass_file(cfg):
     return names
 
 
+def has_embedded(cfg, name):
+    """配置里是否已经写死了凭据（免登录）。看 <auth-user-pass> 块即可"""
+    fp = os.path.join(cfg["clients_dir"], name + ".ovpn")
+    try:
+        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.strip() == "<auth-user-pass>":
+                    return True
+    except OSError:
+        pass
+    return False
+
+
 def cert_expiry(cfg, name):
     """读客户端证书到期时间，返回 (到期时间戳, 剩余天数)；读不到返回 (None, None)"""
     crt = os.path.join(cfg["pki_dir"], "issued", name + ".crt")
@@ -451,6 +464,7 @@ def list_clients(cfg):
                        if ts else "未知"),
             "has_password": cname.lower() in users,
             "nopass": cname.lower() in nopass,
+            "embedded": has_embedded(cfg, cname),
         })
     return out
 
@@ -512,6 +526,15 @@ def clear_client_password(cfg, name):
     if proc.returncode != 0:
         return False, (proc.stderr or proc.stdout).strip()[-200:] or "删除失败"
     return True, "ok"
+
+
+def embed_client_password(cfg, name, password):
+    """把密码写进配置（免登录），服务端照旧校验"""
+    return _run_ce(cfg, ["embed", name, password], timeout=120)
+
+
+def clear_embedded_password(cfg, name):
+    return _run_ce(cfg, ["embed-off", name], timeout=120)
 
 
 def set_client_nopass(cfg, name):
@@ -1278,6 +1301,8 @@ def card_clients(cfg, clients):
 
             if c.get("nopass"):
                 pw = '<span class="tag">免密</span>'
+            elif c.get("embedded"):
+                pw = '<span class="tag on">免登录</span>'
             elif c["has_password"]:
                 pw = '<span class="tag on">已设置</span>'
             elif auth_on:
@@ -1311,6 +1336,17 @@ def card_clients(cfg, clients):
                 '<summary style="cursor:pointer;font-size:12px;color:#6b7280">'
                 '认证 / 密码 / 续期</summary>'
                 '%s'
+                '<form method=post action="/clients/embed" class="row" '
+                'style="margin-top:8px">'
+                '<input type=hidden name=name value="%s">'
+                '<input type=password name=password placeholder="要写进配置的密码" '
+                'style="flex:1;min-width:120px">'
+                '<button class="primary">写入配置（免登录）</button>'
+                '<button name="action" value="clear">移除</button>'
+                '</form>'
+                '<div class="hint" style="margin:4px 0 0">'
+                '写进配置后这个文件本身就能连，不再弹登录框；密码仍由服务端校验，'
+                '改密码旧文件立即失效。</div>'
                 '<form method=post action="/clients/passwd" class="row" '
                 'style="margin-top:8px">'
                 '<input type=hidden name=name value="%s">'
@@ -1326,7 +1362,7 @@ def card_clients(cfg, clients):
                 'style="width:88px" title="新的有效期（天）">'
                 '<button>续期</button>'
                 '<span class="hint" style="margin:0">重新签发，旧配置失效</span>'
-                '</form></details>' % (np_form, name, name))
+                '</form></details>' % (np_form, name, name, name))
 
             confirm = html.escape("吊销 %s 后该配置立即失效，确定？" % c["name"],
                                   quote=True)
@@ -2172,6 +2208,33 @@ class Handler(BaseHTTPRequestHandler):
                         % (name, name))
             return
 
+        if path == "/clients/embed":
+            name = form.get("name", "").strip()
+            if not CLIENT_NAME_RE.match(name):
+                self.go("err", "名称不合法")
+                return
+            if form.get("action") == "clear":
+                ok, out = clear_embedded_password(cfg, name)
+                audit(cfg, ip, "client-embed-clear", "%s -> %s"
+                      % (name, "ok" if ok else out[-80:]))
+                self.go("msg" if ok else "err",
+                        "%s 已恢复弹窗输入（配置已重新生成，需重新下载）" % name
+                        if ok else "移除失败: " + out)
+                return
+            password = form.get("password", "")
+            if len(password) < 6:
+                self.go("err", "密码至少 6 位")
+                return
+            ok, out = embed_client_password(cfg, name, password)
+            audit(cfg, ip, "client-embed", "%s -> %s"
+                  % (name, "ok" if ok else out[-80:]))
+            if ok:
+                self.go("msg", "%s 的凭据已写进配置，下载后直接导入即可连，"
+                               "不再弹登录框" % name)
+            else:
+                self.go("err", "写入失败: " + out)
+            return
+
         if path == "/clients/nopass":
             name = form.get("name", "").strip()
             op = form.get("op", "add")
@@ -2574,7 +2637,8 @@ def cli_status():
         print("           - %s  到期 %s（剩余 %s）  %s"
               % (c["name"], c["expire"], left_txt,
                  "免密（仅证书）" if c["nopass"]
-                 else ("已设密码" if c["has_password"] else "未设密码")))
+                 else ("免登录（凭据在配置里）" if c.get("embedded")
+                       else ("已设密码" if c["has_password"] else "未设密码"))))
     print("密码认证 : %s" % ("已开启" if read_auth_mode(cfg) == "on" else "未开启"))
     print("在线连接 : %s" % ("未知（读不到状态文件）" if online is None else "%d 个" % len(online)))
     for r in (online or []):
