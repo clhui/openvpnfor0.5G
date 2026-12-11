@@ -135,7 +135,7 @@ backup_existing_config
 unlock_as_version
 
 echo "步骤 4/4: 下载并执行官方安装脚本..."
-bash <(curl -fsSL https://openvpn.net/as/install.sh) --yes --as-version "${TARGET_AS_VERSION}"
+bash <(curl -fsSL https://packages.openvpn.net/as/install.sh) --yes --as-version "${TARGET_AS_VERSION}"
 lock_as_version
 
 echo ""
