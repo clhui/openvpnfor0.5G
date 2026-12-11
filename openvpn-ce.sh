@@ -34,6 +34,10 @@ VPN_PUBLIC_IP=${VPN_PUBLIC_IP:-}
 #   china-direct 默认，全部走 VPN，但中国大陆 IP 段直连（国内网站正常）
 #   foreign      只把列出的国外网段送进 VPN，其余全部直连（配置最小）
 SPLIT_MODE=${SPLIT_MODE:-china-direct}
+# china-direct 模式下只保留前缀长度 ≤ 此值的国内网段。
+# 20 约 2000 条 / 84KB，覆盖 98.9% 的国内 IP 空间；全部 7456 条会到 327KB，
+# 超过 OpenVPN Connect(iOS) 的 256KB 上限而无法导入。设为 0 表示不裁剪。
+ROUTE_MAX_PREFIX=${ROUTE_MAX_PREFIX:-20}
 CN_CIDR_CACHE="/etc/openvpn/ce-cn-cidrs.txt"
 # 面板（openvpn-panel.py）维护的自定义分流规则，格式每行: via <IP或CIDR> / direct <IP或CIDR>
 EXTRA_ROUTES_FILE="/etc/openvpn/ce-extra-routes.conf"
@@ -117,10 +121,13 @@ install 选项:
                       all           全局代理（所有流量走 VPN）
                       china-direct  全部走 VPN，但国内 IP 段直连（推荐）
                       foreign       只代理国外常用站点，其余直连
+  --route-prefix N  china-direct 下只保留前缀 ≤ N 的国内网段，默认 20
+                    （约 2000 条 / 84KB；全部 7456 条会超出 iOS 256KB 上限）
+  --route-full      不裁剪，保留全部国内网段（桌面端可用，iOS 会导入失败）
   -h, --help        显示帮助
 
 环境变量:
-  VPN_PORT / VPN_PROTO / VPN_DNS1 / VPN_DNS2 / VPN_PUBLIC_IP / SPLIT_MODE
+  VPN_PORT / VPN_PROTO / VPN_DNS1 / VPN_DNS2 / VPN_PUBLIC_IP / SPLIT_MODE / ROUTE_MAX_PREFIX
 USAGE
 }
 
@@ -142,6 +149,7 @@ VPN_PORT=${VPN_PORT}
 VPN_PROTO=${VPN_PROTO}
 VPN_PUBLIC_IP=${VPN_PUBLIC_IP}
 SPLIT_MODE=${SPLIT_MODE}
+ROUTE_MAX_PREFIX=${ROUTE_MAX_PREFIX}
 EOF
   chmod 600 "$STATE_FILE"
 
@@ -457,8 +465,13 @@ render_client_routes() {
         return 0
       fi
       cnt=$(grep -cE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+' "$list" 2>/dev/null || echo 0)
-      printf '# 分流: 国内 %s 个 IP 段直连，其余走 VPN\n' "$cnt"
-      awk -F/ '
+      if [[ "$ROUTE_MAX_PREFIX" -gt 0 ]]; then
+        printf '# 分流: 国内大段 IP 直连（前缀 /%s 及以内），其余走 VPN\n' "$ROUTE_MAX_PREFIX"
+        printf '# 完整清单 %s 段，此处只保留大段以控制配置体积（iOS 上限 256KB）\n' "$cnt"
+      else
+        printf '# 分流: 国内 %s 个 IP 段直连，其余走 VPN\n' "$cnt"
+      fi
+      awk -v MAXP="$ROUTE_MAX_PREFIX" -F/ '
         function m(p,  i, v, o) {
           o = ""
           for (i = 0; i < 4; i++) {
@@ -470,7 +483,14 @@ render_client_routes() {
           return o
         }
         /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ {
-          printf "route %s %s net_gateway\n", $1, m($2 + 0)
+          p = $2 + 0
+          if (MAXP > 0 && p > MAXP) { skip++; next }
+          kept++
+          printf "route %s %s net_gateway\n", $1, m(p)
+        }
+        END {
+          if (skip > 0)
+            printf "（已省略 %d 条细碎网段，其流量走 VPN，仅影响速度不影响可用性）\n", skip > "/dev/stderr"
         }' "$list"
       ;;
     foreign)
@@ -633,6 +653,8 @@ cmd_install() {
       --proto)   VPN_PROTO="${2:?缺少协议值}"; shift 2 ;;
       --ip)      VPN_PUBLIC_IP="${2:?缺少 IP}"; shift 2 ;;
       --split)   SPLIT_MODE="${2:?缺少分流模式}"; shift 2 ;;
+      --route-full)   ROUTE_MAX_PREFIX=0; shift ;;
+      --route-prefix) ROUTE_MAX_PREFIX="${2:?缺少前缀长度}"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
       *) die "未知参数: $1" ;;
     esac
@@ -646,6 +668,8 @@ cmd_install() {
   [[ "$VPN_PROTO" == "udp" || "$VPN_PROTO" == "tcp" ]] || die "proto 只能是 udp 或 tcp"
   [[ "$VPN_PORT" =~ ^[0-9]+$ ]] && [[ "$VPN_PORT" -ge 1 && "$VPN_PORT" -le 65535 ]] \
     || die "端口不合法: $VPN_PORT"
+  [[ "$ROUTE_MAX_PREFIX" =~ ^[0-9]+$ ]] && [[ "$ROUTE_MAX_PREFIX" -le 32 ]] \
+    || die "--route-prefix 必须是 0-32（0 表示不裁剪）"
 
   log "=================================================="
   log "OpenVPN 社区版部署"

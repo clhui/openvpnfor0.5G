@@ -241,12 +241,14 @@ sudo bash openvpn-ce.sh install --split china-direct --clients phone,laptop
 | 模式 | 行为 | 生成的 .ovpn |
 |---|---|---|
 | `all` | 全局代理，所有流量走 VPN | 约 5 KB |
-| `china-direct`（默认） | 全部走 VPN，但中国大陆 IP 段直连 | 约 328 KB（7456 条路由） |
+| `china-direct`（默认） | 全部走 VPN，但中国大陆 IP 段直连 | 约 84 KB（1979 条路由） |
 | `foreign` | 只把内置的国外网段送进 VPN，其余全部直连 | 约 8 KB（93 条路由） |
 
 - `china-direct` 的国内段清单部署时从 GitHub 拉取，缓存在 `/etc/openvpn/ce-cn-cidrs.txt`，拉取失败会自动回退全局代理并告警。
+- 清单共 7456 段，全部写进配置会到 327 KB，**超过 OpenVPN Connect(iOS) 的 256 KB 上限，手机会导入失败**。所以默认只保留前缀 `/20` 及以内的 1979 个大段，覆盖 98.9% 的国内 IP 空间；被省略的 1.1% 零碎网段会走 VPN，只影响速度不影响可用性。
+- 想调整精度：`--route-prefix 16` 更省（33 KB，覆盖 95.2%）、`--route-prefix 22` 更准（193 KB，覆盖 99.8%）、`--route-full` 不裁剪（327 KB，仅桌面端可用）。
 - `foreign` 内置 Google/YouTube、Cloudflare（OpenAI、Claude）、GitHub、Telegram、X、Meta、Wikipedia、Netflix、AWS、Fastly、Discord 等网段，可按需增删。
-- 改了模式必须重新下载 `.ovpn`，分流规则写在客户端配置里。
+- 改了模式或裁剪精度必须重新生成 `.ovpn`，分流规则写在客户端配置里。
 
 ### 子命令
 
