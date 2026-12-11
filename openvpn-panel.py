@@ -1053,36 +1053,68 @@ def human_size(n):
     return "%.1f GB" % n
 
 
+def _as_int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 0
+
+
 def parse_status(cfg):
-    """解析 openvpn-status.log，返回在线列表；文件不存在返回 None"""
+    """解析 openvpn-status.log，返回在线列表；文件不存在返回 None
+
+    OpenVPN 2.6 默认写 status-version 3，每行是 CLIENT_LIST,CN,来源,内网IP,...
+    老版本写 v1，是 Common Name 表头 + 裸 CSV。两种都得认——
+    只认 v1 的话，2.6 上永远显示「在线 0 个」。
+    """
     path = cfg["status_log"]
     if not os.path.isfile(path):
         return None
     rows = []
+    in_v1 = False
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
-            in_table = False
-            for line in f:
-                line = line.rstrip("\n")
-                if line.startswith("Common Name,"):
-                    in_table = True
+            for raw in f:
+                line = raw.rstrip("\n")
+
+                # 新格式（status-version 2/3）
+                if line.startswith("CLIENT_LIST,"):
+                    p = line.split(",")
+                    if len(p) < 8:
+                        continue
+                    rows.append({
+                        "name": p[1],
+                        "real": p[2],
+                        "vip": p[3],
+                        "recv": _as_int(p[5]),
+                        "sent": _as_int(p[6]),
+                        "since": p[7],
+                        "username": p[9] if len(p) > 9 else "",
+                    })
                     continue
-                if not in_table:
+
+                # 老格式（status-version 1）
+                if line.startswith("Common Name,"):
+                    in_v1 = True
+                    continue
+                if not in_v1:
                     continue
                 if (not line.strip() or line.startswith("ROUTING TABLE")
                         or line.startswith("GLOBAL STATS")
-                        or line.startswith("Updated,")):
-                    break
-                parts = line.split(",")
-                if len(parts) < 6:
+                        or line.startswith("END")):
+                    in_v1 = False
+                    continue
+                p = line.split(",")
+                if len(p) < 6:
                     continue
                 rows.append({
-                    "name": parts[0],
-                    "real": parts[1],
-                    "vip": parts[2],
-                    "recv": int(parts[3]) if parts[3].isdigit() else 0,
-                    "sent": int(parts[4]) if parts[4].isdigit() else 0,
-                    "since": ",".join(parts[5:]).strip(),
+                    "name": p[0],
+                    "real": p[1],
+                    "vip": p[2],
+                    "recv": _as_int(p[3]),
+                    "sent": _as_int(p[4]),
+                    "since": ",".join(p[5:]).strip(),
+                    "username": "",
                 })
     except OSError:
         return None
@@ -1393,7 +1425,8 @@ def card_online(cfg, online):
 <div class="card">
   <h2>在线连接 <span class="tag{tag_cls}">{count} 个</span></h2>
   {inner}
-  <div class="hint">数据来自 {html.escape(cfg["status_log"])}，随服务端写入刷新。</div>
+  <div class="hint">数据来自 {html.escape(cfg["status_log"])}，服务端每 10 秒写一次。
+  断开后最多再显示约 2 分钟（要等 keepalive 超时）。</div>
 </div>
 """
 

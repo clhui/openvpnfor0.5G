@@ -632,7 +632,8 @@ group ${vpn_group}
 persist-key
 persist-tun
 
-status ${LOG_DIR}/openvpn-status.log
+# 每 10 秒刷新一次（默认 60 秒），否则面板「在线连接」要等一分钟才准
+status ${LOG_DIR}/openvpn-status.log 10
 log-append ${LOG_DIR}/openvpn.log
 verb 3
 ${exit_notify}
@@ -1304,7 +1305,16 @@ cmd_status() {
   echo ""
   if [[ -f "${LOG_DIR}/openvpn-status.log" ]]; then
     log "当前连接:"
-    grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+,' "${LOG_DIR}/openvpn-status.log" 2>/dev/null | sed 's/^/  /' || log "  （无）"
+    # 2.6 默认写 CLIENT_LIST 行（status-version 3），老版本是 Common Name 表头
+    # 后面跟裸 CSV。两种都要认，否则永远显示「无」
+    local _out
+    _out=$(awk -F, '
+      /^CLIENT_LIST/ { printf "  %-14s %-22s %s\n", $2, $3, $4; n++; next }
+      /^Common Name,/ { v1 = 1; next }
+      v1 && /^(ROUTING TABLE|GLOBAL STATS|END)/ { v1 = 0; next }
+      v1 && NF >= 6 && $1 != "" { printf "  %-14s %-22s %s\n", $1, $2, $3; n++ }
+    ' "${LOG_DIR}/openvpn-status.log" 2>/dev/null)
+    if [[ -n "$_out" ]]; then printf '%s\n' "$_out"; else log "  （无）"; fi
   fi
 }
 
