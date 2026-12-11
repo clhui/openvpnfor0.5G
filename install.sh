@@ -25,6 +25,7 @@ TARGET_AS_VERSION="$DEFAULT_AS_VERSION"
 AUTO_YES=false
 IS_FRESH_INSTALL=false
 VERSION_SET=false
+FORCE=false
 
 # ---------------------------------------------------------------------------
 # 基础工具函数
@@ -35,10 +36,11 @@ die()  { printf '❌ %s\n' "$*" >&2; exit 1; }
 
 usage() {
   cat <<'USAGE'
-用法: sudo bash deploy-openvpn-as.sh [版本号] [-y|--yes] [-h|--help]
+用法: sudo bash deploy-openvpn-as.sh [版本号] [-y|--yes] [-f|--force] [-h|--help]
 
   版本号        目标 Access Server 版本，默认 3.2.1，形如 2.13.1
   -y, --yes     跳过交互确认
+  -f, --force   即使已是指定版本也强制重装
   -h, --help    显示本帮助
 
 环境变量:
@@ -60,6 +62,9 @@ parse_args() {
     case "$1" in
       -y|--yes)
         AUTO_YES=true
+        ;;
+      -f|--force)
+        FORCE=true
         ;;
       -h|--help)
         usage
@@ -127,18 +132,44 @@ ask_confirm() {
   fi
 }
 
+# 归一化版本号：去掉 dpkg epoch(2:) 与构建后缀(-d0affc91-Debian13)
+# 例: 2:3.2.1-d0affc91-Debian13 -> 3.2.1
+normalize_version() {
+  local v="${1#*:}"
+  printf '%s\n' "${v%%-*}"
+}
+
 confirm_switch_if_needed() {
-  local current_ver
+  local current_ver cur_base tgt_base
   current_ver=$(get_installed_version)
 
   if [[ -n "$current_ver" ]]; then
     IS_FRESH_INSTALL=false
+    cur_base=$(normalize_version "$current_ver")
+    tgt_base=$(normalize_version "$TARGET_AS_VERSION")
+
+    # 已是指定版本（忽略构建后缀），避免无意义地备份 + 解锁 + 重装
+    if [[ "$cur_base" == "$tgt_base" ]] && [[ "$FORCE" == false ]]; then
+      log "======================================================================"
+      log "当前已安装版本: ${current_ver}"
+      log "目标版本      : ${TARGET_AS_VERSION}"
+      log ""
+      log "两者主版本号一致，无需切换（官方安装脚本也会输出 'Nothing to do'）。"
+      log "如需强制重装/修复，请追加 --force 参数。"
+      log "======================================================================"
+      exit 0
+    fi
+
     log "======================================================================"
     log "⚠️  检测到系统已安装 OpenVPN Access Server"
     log "   当前版本: ${current_ver}"
     log "   目标版本: ${TARGET_AS_VERSION}"
-    log "   操作说明: 脚本将先备份 ${AS_ETC}，再进行版本切换。"
-    log "            (注意: 跨大版本降级可能导致极少数新版配置项不兼容)"
+    if [[ "$cur_base" == "$tgt_base" ]]; then
+      log "   操作说明: 版本一致，但因指定了 --force，将强制执行重装。"
+    else
+      log "   操作说明: 脚本将先备份 ${AS_ETC}，再进行版本切换。"
+      log "            (注意: 跨大版本降级可能导致极少数新版配置项不兼容)"
+    fi
     log "======================================================================"
 
     if [[ "$AUTO_YES" == false ]]; then
@@ -436,9 +467,14 @@ show_result() {
       echo "     sudo ${AS_HOME}/scripts/sacli --user openvpn --new_pass '<新密码>' SetLocalPassword"
     fi
   else
-    echo "本次为版本切换，原有配置与账号已保留，请继续使用原密码登录。"
+    echo "本次为版本切换，原有配置与账号已保留。"
     if [[ -s "${AS_HOME}/init.log" ]]; then
-      echo "首次安装时的凭据存档: sudo cat ${AS_HOME}/init.log"
+      echo ""
+      echo "首次安装时的凭据存档如下（若之后改过密码，请以新密码为准）:"
+      if ! extract_credentials; then
+        echo "未能从日志中解析出凭据，原始日志末尾 20 行:"
+        tail -n 20 "${AS_HOME}/init.log"
+      fi
     else
       echo "提示: init.log 仅在首次初始化时生成一次，版本切换不会重新生成，"
       echo "      因此该文件不存在或为空属于正常现象。"
