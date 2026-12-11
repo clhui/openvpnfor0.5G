@@ -117,7 +117,7 @@ backup_existing_config() {
   if [ -d "/usr/local/openvpn_as/etc" ]; then
     local backup_file="/root/openvpn_as_backup_$(date +%Y%m%d_%H%M%S).tar.gz"
     echo "正在备份现有配置与证书至 ${backup_file} ..."
-    tar -czf "${backup_file}" -C /usr/local/openvpn_as etc
+    tar --warning=no-file-ignored -czf "${backup_file}" -C /usr/local/openvpn_as etc 2>/dev/null || tar -czf "${backup_file}" -C /usr/local/openvpn_as etc
   fi
 }
 
