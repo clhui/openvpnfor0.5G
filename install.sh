@@ -7,6 +7,7 @@ if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
 fi
 
 SWAP_SIZE_MB=${SWAP_SIZE_MB:-1024}
+TARGET_AS_VERSION=${TARGET_AS_VERSION:-3.2.1}
 
 ensure_swap() {
   local has_swap
@@ -43,19 +44,33 @@ disable_firewall() {
   echo "防火墙处理完成。"
 }
 
+lock_as_version() {
+  echo "正在锁定 openvpn-as 版本..."
+  if command -v apt-mark >/dev/null 2>&1; then
+    apt-mark hold openvpn-as
+  elif command -v yum >/dev/null 2>&1; then
+    yum versionlock add openvpn-as 2>/dev/null || true
+  fi
+}
+
 echo "步骤 1/3: 检查并创建 Swap..."
 ensure_swap
 
 echo "步骤 2/3: 禁用防火墙..."
 disable_firewall
 
-echo "步骤 3/3: 下载并执行 OpenVPN Access Server 安装脚本..."
-bash <(curl -fsSL https://packages.openvpn.net/as/install.sh) --yes
+echo "步骤 3/3: 下载并执行 OpenVPN Access Server (${TARGET_AS_VERSION}) 安装脚本..."
+bash <(curl -fsSL https://openvpn.net) --yes --as-version "${TARGET_AS_VERSION}"
+lock_as_version
 
 echo ""
 echo "----------------------------------------------------------------------"
-echo "OpenVPN Access Server 安装完成！"
-echo "安装脚本的输出中应包含 Admin UI 地址、用户名 'openvpn' 和一个随机密码。"
-echo "请检查上面的日志以获取登录凭据。"
-echo "你可以使用这些凭据登录 Admin UI 并开始配置。"
+echo "OpenVPN Access Server ${TARGET_AS_VERSION} 安装并锁定完成！"
+if [ -f "/usr/local/openvpn_as/init.log" ]; then
+  echo "初始化日志及登录凭据如下："
+  echo "----------------------------------------------------------------------"
+  cat /usr/local/openvpn_as/init.log
+else
+  echo "未找到 init.log，请检查上方安装输出日志。"
+fi
 echo "----------------------------------------------------------------------"
