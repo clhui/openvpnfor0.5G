@@ -25,6 +25,7 @@ import os
 import re
 import secrets
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -80,6 +81,8 @@ def load_config():
     cfg.setdefault("audit_log", "/var/log/openvpn-panel-audit.log")
     cfg.setdefault("pki_dir", "/etc/openvpn/easy-rsa/pki")
     cfg.setdefault("install_conf", "/etc/openvpn/ce-install.conf")
+    cfg.setdefault("auth_script", "/usr/local/sbin/openvpn-ce-auth.py")
+    cfg.setdefault("users_file", "/etc/openvpn/ce-users.conf")
     cfg.setdefault("cn_cidr_file", "/etc/openvpn/ce-cn-cidrs.txt")
     cfg.setdefault("foreign_cidr_file", "/etc/openvpn/ce-foreign-cidrs.txt")
     cfg.setdefault("services", ["openvpn-server@server", "dnsmasq", "openvpn-panel"])
@@ -368,10 +371,49 @@ def apply_dnsmasq(cfg, domains):
 CLIENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 
+def read_users_file(cfg):
+    """读已设置连接密码的客户端名集合"""
+    names = set()
+    try:
+        with open(cfg["users_file"], "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                name, sep, _ = line.partition(":")
+                if sep and name.strip():
+                    names.add(name.strip().lower())
+    except OSError:
+        pass
+    return names
+
+
+def cert_expiry(cfg, name):
+    """读客户端证书到期时间，返回 (到期时间戳, 剩余天数)；读不到返回 (None, None)"""
+    crt = os.path.join(cfg["pki_dir"], "issued", name + ".crt")
+    if not os.path.isfile(crt):
+        return None, None
+    try:
+        proc = subprocess.run(
+            ["openssl", "x509", "-in", crt, "-noout", "-enddate"],
+            capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if proc.returncode != 0:
+        return None, None
+    raw = proc.stdout.strip().split("=", 1)[-1].strip()
+    try:
+        ts = ssl.cert_time_to_seconds(raw)
+    except ValueError:
+        return None, None
+    return ts, int((ts - time.time()) // 86400)
+
+
 def list_clients(cfg):
     d = cfg["clients_dir"]
     if not os.path.isdir(d):
         return []
+    users = read_users_file(cfg)
     out = []
     for name in sorted(os.listdir(d)):
         if not name.endswith(".ovpn"):
@@ -381,10 +423,17 @@ def list_clients(cfg):
             st = os.stat(p)
         except OSError:
             continue
+        cname = name[:-5]
+        ts, left = cert_expiry(cfg, cname)
         out.append({
-            "name": name[:-5],
+            "name": cname,
             "size": st.st_size,
             "mtime": time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime)),
+            "expire_ts": ts,
+            "days_left": left,
+            "expire": (time.strftime("%Y-%m-%d", time.localtime(ts))
+                       if ts else "未知"),
+            "has_password": cname.lower() in users,
         })
     return out
 
@@ -403,12 +452,53 @@ def _run_ce(cfg, args, timeout=180):
         return False, str(e)
 
 
-def create_client(cfg, name):
-    return _run_ce(cfg, ["add-client", name], timeout=120)
+def create_client(cfg, name, days=None):
+    args = ["add-client", name]
+    if days:
+        args.append(str(days))
+    return _run_ce(cfg, args, timeout=120)
+
+
+def renew_client(cfg, name, days):
+    return _run_ce(cfg, ["renew", name, str(days)], timeout=180)
 
 
 def revoke_client(cfg, name):
     return _run_ce(cfg, ["revoke", name], timeout=120)
+
+
+def set_client_password(cfg, name, password):
+    script = cfg["auth_script"]
+    if not os.path.exists(script):
+        return False, "未找到 %s，请重新执行一次 openvpn-ce.sh install" % script
+    try:
+        proc = subprocess.run(
+            [sys.executable, script, "set", name, password],
+            capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
+    if proc.returncode != 0:
+        return False, (proc.stderr or proc.stdout).strip()[-200:] or "写入失败"
+    return True, "ok"
+
+
+def clear_client_password(cfg, name):
+    script = cfg["auth_script"]
+    if not os.path.exists(script):
+        return False, "未找到 %s" % script
+    try:
+        proc = subprocess.run(
+            [sys.executable, script, "del", name],
+            capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, str(e)
+    if proc.returncode != 0:
+        return False, (proc.stderr or proc.stdout).strip()[-200:] or "删除失败"
+    return True, "ok"
+
+
+def set_auth_mode(cfg, mode):
+    return _run_ce(cfg, ["auth", mode], timeout=300)
 
 
 # ---------------------------------------------------------------------------
@@ -521,6 +611,18 @@ def read_split_mode(cfg):
     except OSError:
         pass
     return "unknown"
+
+
+def read_auth_mode(cfg):
+    """服务端是否启用了用户名密码认证"""
+    try:
+        with open(cfg["install_conf"], "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("AUTH_MODE="):
+                    return line.split("=", 1)[1].strip() or "off"
+    except OSError:
+        pass
+    return "off"
 
 
 def read_route_max_prefix(cfg):
@@ -1087,46 +1189,123 @@ def login_page(err="", need_totp=False):
 
 
 def card_clients(cfg, clients):
+    auth_on = read_auth_mode(cfg) == "on"
+
     if clients:
-        rows = "".join(
-            '<tr><td><b>%s</b></td><td class=mono>%s</td><td class=num>%s</td>'
-            '<td class=act>'
-            '<a class="btn" href="/download/%s">下载</a> '
-            '<form method=post action="/download-token" style=display:inline>'
-            '<input type=hidden name=name value="%s">'
-            '<button>一次性链接</button></form> '
-            '<form method=post action="/clients/revoke" style=display:inline '
-            'onsubmit="return confirm(\'吊销 %s 后该配置立即失效，确定？\')">'
-            '<input type=hidden name=name value="%s">'
-            '<button class="danger">吊销</button></form>'
-            '</td></tr>'
-            % (html.escape(c["name"]), c["mtime"], "%d B" % c["size"],
-               urllib.parse.quote(c["name"]),
-               html.escape(c["name"]), html.escape(c["name"]), html.escape(c["name"]))
-            for c in clients
-        )
-        table = ("<table><tr><th>名称</th><th>更新时间</th><th>大小</th><th></th></tr>%s</table>"
-                 % rows)
+        trs = []
+        for c in clients:
+            name = html.escape(c["name"])
+            q = urllib.parse.quote(c["name"])
+            left = c["days_left"]
+
+            if left is None:
+                exp = '<span class=mono>%s</span>' % html.escape(c["expire"])
+            else:
+                color = ""
+                if left <= 7:
+                    color = "color:#b91c1c;font-weight:600"
+                elif left <= 30:
+                    color = "color:#b45309"
+                exp = ('<span class=mono style="%s">%s</span>'
+                       '<div class=hint style="margin:2px 0 0">剩余 %d 天</div>'
+                       % (color, html.escape(c["expire"]), left))
+
+            if c["has_password"]:
+                pw = '<span class="tag on">已设置</span>'
+            elif auth_on:
+                pw = '<span class="tag off">未设置</span>'
+            else:
+                pw = '<span class="tag">免密</span>'
+
+            detail = (
+                '<details style="margin-top:8px;text-align:left">'
+                '<summary style="cursor:pointer;font-size:12px;color:#6b7280">'
+                '密码 / 续期</summary>'
+                '<form method=post action="/clients/passwd" class="row" '
+                'style="margin-top:8px">'
+                '<input type=hidden name=name value="%s">'
+                '<input type=password name=password placeholder="连接密码（≥6 位）" '
+                'style="flex:1;min-width:120px">'
+                '<button class="primary">保存</button>'
+                '<button name="action" value="clear">清除</button>'
+                '</form>'
+                '<form method=post action="/clients/renew" class="row" '
+                'style="margin-top:6px">'
+                '<input type=hidden name=name value="%s">'
+                '<input type=text name=days value="365" inputmode=numeric '
+                'style="width:88px" title="新的有效期（天）">'
+                '<button>续期</button>'
+                '<span class="hint" style="margin:0">重新签发，旧配置失效</span>'
+                '</form></details>' % (name, name))
+
+            confirm = html.escape("吊销 %s 后该配置立即失效，确定？" % c["name"],
+                                  quote=True)
+            trs.append(
+                '<tr><td><b>%s</b><div class=hint style="margin:2px 0 0">%d B</div></td>'
+                '<td>%s</td><td>%s</td>'
+                '<td class=act style="width:240px">'
+                '<a class="btn" href="/download/%s">下载</a> '
+                '<form method=post action="/download-token" style=display:inline>'
+                '<input type=hidden name=name value="%s">'
+                '<button>链接</button></form> '
+                '<form method=post action="/clients/revoke" style=display:inline '
+                'onsubmit="return confirm(&quot;%s&quot;)">'
+                '<input type=hidden name=name value="%s">'
+                '<button class="danger">吊销</button></form>%s</td></tr>'
+                % (name, c["size"], exp, pw, q, name, confirm, name, detail))
+
+        table = ("<table><tr><th>客户端</th><th>到期</th><th>密码</th><th></th></tr>"
+                 "%s</table>" % "".join(trs))
     else:
         table = '<div class="empty">还没有客户端配置，用下面的表单新建一个。</div>'
 
-    return f"""
-<div class="card">
-  <h2>客户端配置 <span class="tag">autologin · 无需账号密码</span></h2>
-  {table}
-  <div class="row" style="margin-top:14px">
-    <a class="btn" href="/download-all">打包下载全部（.tar.gz）</a>
-    <span class="hint" style="margin:0">一次拿全，解压后逐个导入</span>
-  </div>
-  <form method=post action="/clients/new" class="row" style="margin-top:14px">
-    <input type="text" name="name" placeholder="新客户端名称，如 phone / laptop" required>
-    <button class="primary">新建</button>
-  </form>
-  <div class="hint">下载后直接导入客户端即可连接。吊销会删除配置并更新 CRL，立即失效。</div>
-  <div class="hint">服务器上也能直接取：<code>openvpn-panel.py --token phone</code> 生成一次性链接，
-  <code>openvpn-panel.py --bundle</code> 打包到 /root 供 scp。</div>
-</div>
-"""
+    if auth_on:
+        mode_tag = '<span class="tag on">已开启</span>'
+        toggle = ('<form method=post action="/auth/mode" style=display:inline '
+                  'onsubmit="return confirm(&quot;关闭后所有客户端不再需要密码，确定？&quot;)">'
+                  '<input type=hidden name=mode value=off>'
+                  '<button>关闭密码认证</button></form>')
+        mode_hint = ('客户端连接时用户名填客户端名称，密码是下面设置的。'
+                     '改密码不需要重新下载配置。')
+    else:
+        mode_tag = '<span class="tag">未开启</span>'
+        toggle = ('<form method=post action="/auth/mode" style=display:inline '
+                  'onsubmit="return confirm(&quot;开启后所有客户端都必须输密码，'
+                  '且 .ovpn 会重新生成（旧配置失效），确定？&quot;)">'
+                  '<input type=hidden name=mode value=on>'
+                  '<button class="primary">开启密码认证</button></form>')
+        mode_hint = ('开启后 .ovpn 会重新生成，旧配置立即失效，需要重新下载。'
+                     '没设密码的客户端会连不上，开启前先把密码设好。')
+
+    return (
+        '<div class="card">'
+        '<h2>客户端配置 <span class="tag">%s</span></h2>'
+        '%s'
+        '<div class="row" style="margin-top:14px">'
+        '<a class="btn" href="/download-all">打包下载全部（.tar.gz）</a>'
+        '<span class="hint" style="margin:0">一次拿全，解压后逐个导入</span>'
+        '</div>'
+        '<form method=post action="/clients/new" style="margin-top:14px">'
+        '<div class="row">'
+        '<input type="text" name="name" placeholder="新客户端名称，如 phone / laptop" required>'
+        '<input type="text" name="days" value="365" inputmode=numeric '
+        'style="width:96px" title="证书有效期（天）">'
+        '<button class="primary">新建</button>'
+        '</div>'
+        '<div class="row" style="margin-top:8px">'
+        '<input type="password" name="password" placeholder="连接密码（可留空，之后也能设）">'
+        '</div>'
+        '</form>'
+        '<div class="row" style="margin-top:14px;padding-top:12px;'
+        'border-top:1px solid var(--line)">'
+        '<span style="font-size:13px">用户名密码认证 %s</span>%s</div>'
+        '<div class="hint">%s</div>'
+        '<div class="hint">下载后直接导入客户端即可连接。吊销会删除配置并更新 CRL，立即失效。</div>'
+        '<div class="hint">服务器上也能直接取：<code>openvpn-panel.py --token phone</code> '
+        '生成一次性链接，<code>openvpn-panel.py --bundle</code> 打包到 /root 供 scp。</div>'
+        '</div>'
+        % ("证书 + 密码" if auth_on else "autologin · 无需账号密码",
+           table, mode_tag, toggle, mode_hint))
 
 
 def card_online(cfg, online):
@@ -1839,10 +2018,86 @@ class Handler(BaseHTTPRequestHandler):
             if not CLIENT_NAME_RE.match(name):
                 self.go("err", "名称只能包含字母数字下划线短横线")
                 return
-            ok, out = create_client(cfg, name)
-            audit(cfg, ip, "client-new", "%s -> %s" % (name, "ok" if ok else out[-80:]))
+            days = form.get("days", "").strip()
+            if days and not (days.isdigit() and 1 <= int(days) <= 3650):
+                self.go("err", "有效期必须是 1-3650 天")
+                return
+            ok, out = create_client(cfg, name, days or None)
+            audit(cfg, ip, "client-new", "%s days=%s -> %s"
+                  % (name, days or "-", "ok" if ok else out[-80:]))
+            if not ok:
+                self.go("err", "创建失败: " + out)
+                return
+            msg = "客户端 %s 已创建" % name
+            password = form.get("password", "")
+            if password:
+                if len(password) < 6:
+                    self.go("warn", msg + "，但密码不足 6 位，没有设置")
+                    return
+                pok, pout = set_client_password(cfg, name, password)
+                msg += ("，连接密码已设置" if pok else "，但密码设置失败: " + pout)
+            self.go("msg", msg)
+            return
+
+        if path == "/clients/passwd":
+            name = form.get("name", "").strip()
+            if not CLIENT_NAME_RE.match(name):
+                self.go("err", "名称不合法")
+                return
+            if form.get("action") == "clear":
+                ok, out = clear_client_password(cfg, name)
+                audit(cfg, ip, "client-passwd-clear", "%s -> %s"
+                      % (name, "ok" if ok else out))
+                self.go("msg" if ok else "err",
+                        "%s 的连接密码已清除" % name if ok else "清除失败: " + out)
+                return
+            password = form.get("password", "")
+            if len(password) < 6:
+                self.go("err", "密码至少 6 位")
+                return
+            ok, out = set_client_password(cfg, name, password)
+            audit(cfg, ip, "client-passwd", "%s -> %s"
+                  % (name, "ok" if ok else out))
+            if not ok:
+                self.go("err", "设置失败: " + out)
+                return
+            if read_auth_mode(cfg) != "on":
+                self.go("warn", "%s 的密码已保存，但密码认证还没开启，目前不生效" % name)
+            else:
+                self.go("msg", "%s 的密码已更新（用户名 %s），不用重新下载配置"
+                        % (name, name))
+            return
+
+        if path == "/clients/renew":
+            name = form.get("name", "").strip()
+            if not CLIENT_NAME_RE.match(name):
+                self.go("err", "名称不合法")
+                return
+            days = form.get("days", "").strip()
+            if not (days.isdigit() and 1 <= int(days) <= 3650):
+                self.go("err", "有效期必须是 1-3650 天")
+                return
+            ok, out = renew_client(cfg, name, days)
+            audit(cfg, ip, "client-renew", "%s %s天 -> %s"
+                  % (name, days, "ok" if ok else out[-80:]))
             self.go("msg" if ok else "err",
-                    "客户端 %s 已创建" % name if ok else "创建失败: " + out)
+                    "%s 已续期到 %s 天后，需要重新下载配置" % (name, days)
+                    if ok else "续期失败: " + out)
+            return
+
+        if path == "/auth/mode":
+            mode = form.get("mode", "")
+            if mode not in ("on", "off"):
+                self.go("err", "参数不合法")
+                return
+            ok, out = set_auth_mode(cfg, mode)
+            audit(cfg, ip, "auth-mode", "%s -> %s"
+                  % (mode, "ok" if ok else out[-80:]))
+            if ok:
+                self.go("msg", "密码认证已%s，所有 .ovpn 已重新生成，请重新下载"
+                        % ("开启" if mode == "on" else "关闭"))
+            else:
+                self.go("err", "切换失败: " + out)
             return
 
         if path == "/clients/revoke":
@@ -2184,7 +2439,12 @@ def cli_status():
     print("分流模式 : %s" % read_split_mode(cfg))
     print("客户端   : %d 个" % len(clients))
     for c in clients:
-        print("           - %s (%s)" % (c["name"], c["mtime"]))
+        left = c["days_left"]
+        left_txt = "—" if left is None else "%d 天" % left
+        print("           - %s  到期 %s（剩余 %s）  %s"
+              % (c["name"], c["expire"], left_txt,
+                 "已设密码" if c["has_password"] else "免密"))
+    print("密码认证 : %s" % ("已开启" if read_auth_mode(cfg) == "on" else "未开启"))
     print("在线连接 : %s" % ("未知（读不到状态文件）" if online is None else "%d 个" % len(online)))
     for r in (online or []):
         print("           - %s %s %s" % (r["name"], r["vip"], r["real"]))

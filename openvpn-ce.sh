@@ -38,6 +38,13 @@ SPLIT_MODE=${SPLIT_MODE:-china-direct}
 # 20 约 2000 条 / 84KB，覆盖 98.9% 的国内 IP 空间；全部 7456 条会到 327KB，
 # 超过 OpenVPN Connect(iOS) 的 256KB 上限而无法导入。设为 0 表示不裁剪。
 ROUTE_MAX_PREFIX=${ROUTE_MAX_PREFIX:-20}
+
+# 客户端认证方式:
+#   off  仅证书认证（默认），配置文件谁拿到谁能连
+#   on   证书 + 用户名密码，服务端校验，密码对了才放行
+AUTH_MODE=${AUTH_MODE:-off}
+# 新签发客户端证书的默认有效期（天）
+CLIENT_DAYS=${CLIENT_DAYS:-365}
 CN_CIDR_CACHE="/etc/openvpn/ce-cn-cidrs.txt"
 # 面板（openvpn-panel.py）维护的自定义分流规则，格式每行: via <IP或CIDR> / direct <IP或CIDR>
 EXTRA_ROUTES_FILE="/etc/openvpn/ce-extra-routes.conf"
@@ -97,6 +104,8 @@ CLIENT_DIR="/root/openvpn-clients"
 STATE_FILE="/etc/openvpn/ce-install.conf"
 NAT_SCRIPT="/usr/local/sbin/openvpn-nat.sh"
 NAT_UNIT="/etc/systemd/system/openvpn-nat.service"
+AUTH_SCRIPT="/usr/local/sbin/openvpn-ce-auth.py"
+USERS_FILE="/etc/openvpn/ce-users.conf"
 
 # ---------------------------------------------------------------------------
 log()  { printf '%s\n' "$*"; }
@@ -107,8 +116,12 @@ usage() {
   cat <<'USAGE'
 用法:
   openvpn-ce.sh install [选项]      安装服务端
-  openvpn-ce.sh add-client <名称>   新增客户端
-  openvpn-ce.sh list                列出客户端
+  openvpn-ce.sh add-client <名称> [天数]   新增客户端（默认 365 天）
+  openvpn-ce.sh list                列出客户端（含到期时间、是否有密码）
+  openvpn-ce.sh renew <名称> [天数]  续期：重新签发证书并重新导出配置
+  openvpn-ce.sh passwd <名称> <密码>  设置客户端连接密码
+  openvpn-ce.sh passwd-del <名称>   清除客户端连接密码
+  openvpn-ce.sh auth on|off         开启/关闭用户名密码认证
   openvpn-ce.sh revoke <名称>       吊销客户端
   openvpn-ce.sh status              查看服务状态
 
@@ -117,6 +130,8 @@ install 选项:
   --port N          服务端口，默认 1194
   --proto udp|tcp   传输协议，默认 udp
   --ip ADDR         客户端连接用的公网地址（默认自动探测）
+  --days N          新客户端证书有效期，默认 365 天
+  --auth on|off     是否启用用户名密码认证，默认 off（仅证书）
   --split MODE      分流模式，默认 china-direct
                       all           全局代理（所有流量走 VPN）
                       china-direct  全部走 VPN，但国内 IP 段直连（推荐）
@@ -127,7 +142,8 @@ install 选项:
   -h, --help        显示帮助
 
 环境变量:
-  VPN_PORT / VPN_PROTO / VPN_DNS1 / VPN_DNS2 / VPN_PUBLIC_IP / SPLIT_MODE / ROUTE_MAX_PREFIX
+  VPN_PORT / VPN_PROTO / VPN_DNS1 / VPN_DNS2 / VPN_PUBLIC_IP / SPLIT_MODE
+  ROUTE_MAX_PREFIX / AUTH_MODE / CLIENT_DAYS
 USAGE
 }
 
@@ -150,6 +166,8 @@ VPN_PROTO=${VPN_PROTO}
 VPN_PUBLIC_IP=${VPN_PUBLIC_IP}
 SPLIT_MODE=${SPLIT_MODE}
 ROUTE_MAX_PREFIX=${ROUTE_MAX_PREFIX}
+AUTH_MODE=${AUTH_MODE}
+CLIENT_DAYS=${CLIENT_DAYS}
 EOF
   chmod 600 "$STATE_FILE"
 
@@ -262,6 +280,187 @@ build_server_cert() {
   log "✅ 服务端证书与 tls-crypt 密钥就绪"
 }
 
+write_auth_script() {
+  # 认证脚本由 OpenVPN 直接调用，必须能独立运行（不依赖本脚本）
+  cat > "$AUTH_SCRIPT" <<'PYEOF'
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""OpenVPN auth-user-pass-verify 脚本
+
+两种用法：
+  openvpn-ce-auth.py <凭据文件>          OpenVPN 调用（via-file）
+  openvpn-ce-auth.py set <用户> <密码>   设置/更新密码
+  openvpn-ce-auth.py del <用户>          删除密码
+  openvpn-ce-auth.py list                列出已设置密码的用户
+
+密码用 PBKDF2-SHA256 存储，不落明文。
+退出码 0 表示认证通过，非 0 表示拒绝。
+"""
+import base64
+import hashlib
+import hmac
+import os
+import secrets
+import sys
+
+USERS_FILE = "/etc/openvpn/ce-users.conf"
+ITERATIONS = 200000
+
+
+def load_users():
+    users = {}
+    try:
+        with open(USERS_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                name, sep, digest = line.partition(":")
+                if sep and name.strip():
+                    users[name.strip()] = digest.strip()
+    except OSError:
+        pass
+    return users
+
+
+def save_users(users):
+    d = os.path.dirname(USERS_FILE)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = USERS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("# 由 openvpn-ce 管理，格式：用户名:密码哈希\n")
+        for name in sorted(users):
+            f.write("%s:%s\n" % (name, users[name]))
+    # OpenVPN 降权后是以 nobody/nogroup 身份调用本脚本的，
+    # 所以文件要 0640 且属组为 VPN 运行组，否则读不到直接判失败
+    os.chmod(tmp, 0o640)
+    gid = _vpn_gid()
+    if gid >= 0:
+        try:
+            os.chown(tmp, 0, gid)
+        except OSError:
+            pass
+    os.replace(tmp, USERS_FILE)
+
+
+def _vpn_gid():
+    try:
+        import grp
+    except ImportError:
+        return -1
+    for name in ("nogroup", "nobody"):
+        try:
+            return grp.getgrnam(name).gr_gid
+        except KeyError:
+            continue
+    return -1
+
+
+def make_hash(password):
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, ITERATIONS)
+    return "pbkdf2_sha256$%d$%s$%s" % (
+        ITERATIONS,
+        base64.b64encode(salt).decode(),
+        base64.b64encode(dk).decode())
+
+
+def check_hash(stored, password):
+    try:
+        algo, iters, salt_b64, want_b64 = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        salt = base64.b64decode(salt_b64)
+        want = base64.b64decode(want_b64)
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
+                                 salt, int(iters))
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(dk, want)
+
+
+def lookup(users, user):
+    if user in users:
+        return users[user]
+    for name, digest in users.items():
+        if name.lower() == user.lower():
+            return digest
+    return None
+
+
+def do_check(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return 1
+    if len(lines) < 2:
+        return 1
+    user, password = lines[0].strip(), lines[1]
+    if not user:
+        return 1
+    stored = lookup(load_users(), user)
+    if not stored:
+        return 1
+    return 0 if check_hash(stored, password) else 1
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print("用法: openvpn-ce-auth.py <凭据文件> | set <用户> <密码> | del <用户> | list",
+              file=sys.stderr)
+        return 2
+    cmd = args[0]
+    if cmd == "set":
+        if len(args) < 3:
+            print("用法: set <用户> <密码>", file=sys.stderr)
+            return 2
+        users = load_users()
+        users[args[1]] = make_hash(args[2])
+        save_users(users)
+        print("OK")
+        return 0
+    if cmd == "del":
+        if len(args) < 2:
+            print("用法: del <用户>", file=sys.stderr)
+            return 2
+        users = load_users()
+        users.pop(args[1], None)
+        save_users(users)
+        print("OK")
+        return 0
+    if cmd == "list":
+        for name in sorted(load_users()):
+            print(name)
+        return 0
+    return do_check(cmd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PYEOF
+  chmod 755 "$AUTH_SCRIPT"
+
+  # 用户密码表：默认空文件。0640 + VPN 运行组，
+  # 因为 OpenVPN 降权后以 nobody 身份执行本脚本
+  if [[ ! -f "$USERS_FILE" ]]; then
+    printf '# 由 openvpn-ce 管理，格式：用户名:密码哈希\n' > "$USERS_FILE"
+  fi
+  chgrp "$(vpn_group_name)" "$USERS_FILE" 2>/dev/null || true
+  chmod 640 "$USERS_FILE"
+  log "✅ 认证脚本就绪: ${AUTH_SCRIPT}"
+}
+
+vpn_group_name() {
+  if getent group nogroup >/dev/null 2>&1; then
+    printf 'nogroup'
+  else
+    printf 'nobody'
+  fi
+}
+
 write_server_conf() {
   mkdir -p "$SERVER_DIR" "$LOG_DIR"
   local conf="${SERVER_DIR}/server.conf"
@@ -289,6 +488,14 @@ write_server_conf() {
     gw_push='push "redirect-gateway def1 bypass-dhcp"'
   fi
 
+  # 证书之外再加一道用户名密码。注意不能配 auth-user-pass-optional：
+  # 那样客户端只要删掉配置里的 auth-user-pass 就能跳过密码直接连。
+  local auth_conf=""
+  if [[ "$AUTH_MODE" == "on" ]]; then
+    auth_conf="script-security 2
+auth-user-pass-verify ${AUTH_SCRIPT} via-file"
+  fi
+
   cat > "$conf" <<EOF
 # OpenVPN 社区版服务端配置（由 openvpn-ce.sh 生成）
 port ${VPN_PORT}
@@ -302,6 +509,7 @@ key  ${EASYRSA_DIR}/pki/private/server.key
 dh   none
 crl-verify ${EASYRSA_DIR}/pki/crl.pem
 tls-crypt ${EASYRSA_DIR}/pki/ta.key
+${auth_conf}
 
 server ${VPN_NET} ${VPN_NETMASK}
 ifconfig-pool-persist ${SERVER_DIR}/ipp.txt
@@ -537,28 +745,47 @@ render_extra_routes() {
 # ---------------------------------------------------------------------------
 build_client() {
   local name="$1"
+  local days="${2:-$CLIENT_DAYS}"
   [[ "$name" =~ ^[A-Za-z0-9_-]{1,32}$ ]] || die "客户端名称只能包含字母数字下划线短横线，且不超过 32 字符"
+  [[ "$days" =~ ^[0-9]+$ ]] && [[ "$days" -ge 1 && "$days" -le 3650 ]] \
+    || die "有效期必须是 1-3650 天，收到: ${days}"
 
   local pki="${EASYRSA_DIR}/pki"
   [[ -f "${pki}/ca.crt" ]] || die "PKI 不存在，请先执行 install"
 
   if [[ -f "${pki}/issued/${name}.crt" ]]; then
     log "客户端 ${name} 已存在，直接重新导出配置"
+    log "  （想改有效期请用: $0 renew ${name} <天数>）"
   else
-    log "正在签发客户端证书: ${name}"
+    log "正在签发客户端证书: ${name}（有效期 ${days} 天）"
     cd "$EASYRSA_DIR"
     export EASYRSA_ALGO=ec EASYRSA_CURVE=prime256v1 EASYRSA_BATCH=1
-    ./easyrsa build-client-full "$name" nopass >/dev/null 2>&1 \
-      || die "客户端证书签发失败"
+    # 曾经吊销过的同名客户端会留下 CSR 和旧私钥，不清掉会报
+    # 「Request file already exists」/「Key file already exists」
+    rm -f "pki/reqs/${name}.req" "pki/private/${name}.key"
+    local build_out
+    if ! build_out=$(./easyrsa --days="$days" build-client-full "$name" nopass 2>&1); then
+      printf '%s\n' "$build_out" | tail -6 >&2
+      die "客户端证书签发失败"
+    fi
+  fi
+
+  # 开了密码认证，配置里就要有 auth-user-pass，客户端会弹窗要用户名密码
+  local auth_line=""
+  if [[ "$AUTH_MODE" == "on" ]]; then
+    auth_line="auth-user-pass"
   fi
 
   mkdir -p "$CLIENT_DIR"
   local out="${CLIENT_DIR}/${name}.ovpn"
+  local not_after
+  not_after=$(cert_end_date "${pki}/issued/${name}.crt")
 
   {
     cat <<EOF
 # OpenVPN 客户端配置 - ${name}
 # 生成时间: $(date '+%Y-%m-%d %H:%M:%S')
+# 证书到期: ${not_after:-未知}
 client
 dev tun
 proto ${VPN_PROTO}
@@ -568,6 +795,7 @@ nobind
 persist-key
 persist-tun
 remote-cert-tls server
+${auth_line}
 data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305
 auth SHA256
 verb 3
@@ -596,6 +824,28 @@ EOF
   log "✅ 客户端配置已生成: ${out}"
 }
 
+cert_end_date() {
+  local crt="$1" raw d
+  [[ -f "$crt" ]] || return 0
+  raw=$(openssl x509 -in "$crt" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
+  [[ -n "$raw" ]] || return 0
+  if d=$(date -d "$raw" '+%Y-%m-%d' 2>/dev/null); then
+    printf '%s' "$d"
+  else
+    printf '%s' "$raw"
+  fi
+}
+
+cert_days_left() {
+  local crt="$1" raw end now
+  [[ -f "$crt" ]] || return 0
+  raw=$(openssl x509 -in "$crt" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
+  [[ -n "$raw" ]] || return 0
+  end=$(date -d "$raw" +%s 2>/dev/null) || return 0
+  now=$(date +%s)
+  printf '%s' $(( (end - now) / 86400 ))
+}
+
 list_clients() {
   local pki="${EASYRSA_DIR}/pki"
   local dir="${pki}/issued"
@@ -604,6 +854,7 @@ list_clients() {
     return 0
   fi
   local found=false
+  printf '  %-18s %-8s %-12s %-6s %s\n' "名称" "状态" "到期" "剩余" "密码"
   while IFS= read -r f; do
     local n
     n=$(basename "$f" .crt)
@@ -617,13 +868,125 @@ list_clients() {
       fi
     fi
 
-    local cfg="${CLIENT_DIR}/${n}.ovpn"
-    local exists="无配置"
-    [[ -f "$cfg" ]] && exists="$cfg"
-    printf '  %-20s %-8s %s\n' "$n" "$status" "$exists"
+    local left
+    left=$(cert_days_left "$f")
+    local left_txt="—"
+    [[ -n "$left" ]] && left_txt="${left}天"
+
+    local has_pw="免密"
+    if [[ -f "$USERS_FILE" ]] && grep -qiE "^${n}:" "$USERS_FILE"; then
+      has_pw="已设置"
+    fi
+
+    printf '  %-18s %-8s %-12s %-6s %s\n' \
+      "$n" "$status" "$(cert_end_date "$f")" "$left_txt" "$has_pw"
     found=true
   done < <(find "$dir" -maxdepth 1 -name '*.crt' 2>/dev/null | sort)
   [[ "$found" == true ]] || log "  （暂无客户端）"
+}
+
+renew_client() {
+  local name="$1"
+  local days="${2:-$CLIENT_DAYS}"
+  local pki="${EASYRSA_DIR}/pki"
+  [[ -f "${pki}/issued/${name}.crt" ]] || die "客户端 ${name} 不存在"
+  [[ "$days" =~ ^[0-9]+$ ]] && [[ "$days" -ge 1 && "$days" -le 3650 ]] \
+    || die "有效期必须是 1-3650 天，收到: ${days}"
+
+  log "正在重新签发 ${name}（有效期 ${days} 天）..."
+  cd "$EASYRSA_DIR"
+  export EASYRSA_BATCH=1 EASYRSA_ALGO=ec EASYRSA_CURVE=prime256v1
+  # 同名证书不能直接覆盖：先吊销旧证书把 issued 下的文件挪走，再签发新的
+  ./easyrsa --batch revoke "$name" >/dev/null 2>&1 || die "旧证书吊销失败"
+  # revoke 只挪走 issued/ 下的证书，reqs/ 和 private/ 会留着，
+  # 同名重签会被这两个文件挡住
+  rm -f "${pki}/reqs/${name}.req" "${pki}/issued/${name}.crt" "${pki}/private/${name}.key"
+  ./easyrsa gen-crl >/dev/null 2>&1 || true
+  local build_out
+  if ! build_out=$(./easyrsa --days="$days" build-client-full "$name" nopass 2>&1); then
+    printf '%s\n' "$build_out" | tail -6 >&2
+    die "重新签发失败"
+  fi
+
+  build_client "$name" "$days" >/dev/null
+  log "✅ ${name} 已续期到 $(cert_end_date "${pki}/issued/${name}.crt")"
+  log "   新配置: ${CLIENT_DIR}/${name}.ovpn（旧配置已失效，需要重新下载）"
+}
+
+set_client_password() {
+  local name="$1" pass="$2"
+  command -v python3 >/dev/null 2>&1 || die "需要 python3 才能设置密码"
+  [[ -n "$pass" ]] || die "密码不能为空"
+  [[ ${#pass} -ge 6 ]] || die "密码至少 6 位"
+  [[ -f "$AUTH_SCRIPT" ]] || write_auth_script
+  chmod 755 "$AUTH_SCRIPT" 2>/dev/null || true
+  python3 "$AUTH_SCRIPT" set "$name" "$pass" >/dev/null || die "写入密码失败"
+  log "✅ 已设置 ${name} 的连接密码"
+  log "   客户端连接时用户名填: ${name}"
+  if [[ "$AUTH_MODE" != "on" ]]; then
+    warn "当前密码认证未开启，这个密码暂时不生效。执行: $0 auth on"
+  fi
+}
+
+clear_client_password() {
+  local name="$1"
+  [[ -f "$AUTH_SCRIPT" ]] || die "认证脚本不存在"
+  python3 "$AUTH_SCRIPT" del "$name" >/dev/null || die "删除密码失败"
+  log "✅ 已清除 ${name} 的连接密码"
+}
+
+set_auth_mode() {
+  local mode="$1"
+  case "$mode" in
+    on|off) ;;
+    *) die "auth 只能是 on 或 off" ;;
+  esac
+
+  AUTH_MODE="$mode"
+  write_auth_script
+  write_server_conf
+  save_state
+
+  # 重新导出所有客户端配置，让 auth-user-pass 行跟着变
+  local pki="${EASYRSA_DIR}/pki" n
+  for f in "${pki}"/issued/*.crt; do
+    [[ -f "$f" ]] || continue
+    n=$(basename "$f" .crt)
+    [[ "$n" == "server" ]] && continue
+    build_client "$n" >/dev/null 2>&1 || warn "重新导出 ${n} 失败"
+  done
+
+  if systemctl restart openvpn-server@server >/dev/null 2>&1; then
+    log "✅ 服务已重启"
+  else
+    warn "服务重启失败，请手动检查: journalctl -u openvpn-server@server -n 30"
+  fi
+
+  if [[ "$mode" == "on" ]]; then
+    log "✅ 已开启用户名密码认证"
+    local missing
+    missing=$(list_missing_passwords)
+    if [[ -n "$missing" ]]; then
+      warn "以下客户端还没有密码，现在连不上: ${missing}"
+      warn "用 '$0 passwd <名称> <密码>' 逐个设置"
+    fi
+    log "   客户端连接时用户名 = 客户端名称，密码 = 你设置的那个"
+  else
+    log "✅ 已关闭用户名密码认证，回到仅证书认证"
+  fi
+}
+
+list_missing_passwords() {
+  local pki="${EASYRSA_DIR}/pki" n out=""
+  for f in "${pki}"/issued/*.crt; do
+    [[ -f "$f" ]] || continue
+    n=$(basename "$f" .crt)
+    [[ "$n" == "server" ]] && continue
+    if [[ ! -f "$USERS_FILE" ]] || ! grep -qiE "^${n}:" "$USERS_FILE"; then
+      out="${out} ${n}"
+    fi
+  done
+  printf '%s' "${out# }"
 }
 
 revoke_client() {
@@ -655,6 +1018,8 @@ cmd_install() {
       --split)   SPLIT_MODE="${2:?缺少分流模式}"; shift 2 ;;
       --route-full)   ROUTE_MAX_PREFIX=0; shift ;;
       --route-prefix) ROUTE_MAX_PREFIX="${2:?缺少前缀长度}"; shift 2 ;;
+      --days)    CLIENT_DAYS="${2:?缺少天数}"; shift 2 ;;
+      --auth)    AUTH_MODE="${2:?缺少 on/off}"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
       *) die "未知参数: $1" ;;
     esac
@@ -670,6 +1035,10 @@ cmd_install() {
     || die "端口不合法: $VPN_PORT"
   [[ "$ROUTE_MAX_PREFIX" =~ ^[0-9]+$ ]] && [[ "$ROUTE_MAX_PREFIX" -le 32 ]] \
     || die "--route-prefix 必须是 0-32（0 表示不裁剪）"
+  [[ "$CLIENT_DAYS" =~ ^[0-9]+$ ]] && [[ "$CLIENT_DAYS" -ge 1 && "$CLIENT_DAYS" -le 3650 ]] \
+    || die "--days 必须是 1-3650"
+  [[ "$AUTH_MODE" == "on" || "$AUTH_MODE" == "off" ]] \
+    || die "--auth 只能是 on 或 off"
 
   log "=================================================="
   log "OpenVPN 社区版部署"
@@ -681,6 +1050,8 @@ cmd_install() {
     china-direct) log "  分流: 国内 IP 直连，其余走 VPN" ;;
     foreign)      log "  分流: 仅 ${#FOREIGN_CIDRS[@]} 个国外网段走 VPN" ;;
   esac
+  log "  认证: $([[ "$AUTH_MODE" == "on" ]] && echo "证书 + 用户名密码" || echo "仅证书")"
+  log "  有效期: ${CLIENT_DAYS} 天"
   log "=================================================="
 
   if systemctl is-active --quiet openvpnas 2>/dev/null; then
@@ -702,6 +1073,7 @@ cmd_install() {
 
   init_pki
   build_server_cert
+  write_auth_script
   write_server_conf
   enable_forwarding
   setup_nat
@@ -714,7 +1086,7 @@ cmd_install() {
     IFS=',' read -ra names <<< "$clients_arg"
     for n in "${names[@]}"; do
       n=$(printf '%s' "$n" | tr -d '[:space:]')
-      [[ -n "$n" ]] && build_client "$n"
+      [[ -n "$n" ]] && build_client "$n" "$CLIENT_DAYS"
     done
   fi
 
@@ -758,8 +1130,17 @@ main() {
 
   case "$cmd" in
     install)     load_state; cmd_install "$@" ;;
-    add-client)  load_state; [[ $# -ge 1 ]] || die "用法: add-client <名称>"; build_client "$1" ;;
+    add-client)  load_state; [[ $# -ge 1 ]] || die "用法: add-client <名称> [天数]"
+                 build_client "$1" "${2:-}" ;;
     list)        load_state; log "客户端列表:"; list_clients ;;
+    renew)       load_state; [[ $# -ge 1 ]] || die "用法: renew <名称> [天数]"
+                 renew_client "$1" "${2:-}" ;;
+    passwd)      load_state; [[ $# -ge 2 ]] || die "用法: passwd <名称> <密码>"
+                 set_client_password "$1" "$2" ;;
+    passwd-del)  load_state; [[ $# -ge 1 ]] || die "用法: passwd-del <名称>"
+                 clear_client_password "$1" ;;
+    auth)        load_state; [[ $# -ge 1 ]] || die "用法: auth on|off"
+                 set_auth_mode "$1" ;;
     revoke)      load_state; [[ $# -ge 1 ]] || die "用法: revoke <名称>"; revoke_client "$1" ;;
     status)      cmd_status ;;
     -h|--help|"") usage ;;
