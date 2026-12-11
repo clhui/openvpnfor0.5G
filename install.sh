@@ -504,6 +504,65 @@ install_as() {
 # ---------------------------------------------------------------------------
 # 收尾校验
 # ---------------------------------------------------------------------------
+# 检查 UDP daemon 端口是否已持久化到配置库
+# AS 会按 configdb 重建 daemon；若缺少 vpn.server.daemon.udp.port，
+# 服务一旦重启，1194 就会消失（官方安装脚本存在此缺陷）
+ensure_udp_daemon() {
+  local sacli="${AS_HOME}/scripts/sacli"
+  if [[ ! -x "$sacli" ]]; then
+    warn "未找到 sacli，跳过 UDP daemon 检查。"
+    return 0
+  fi
+
+  local udp_port
+  udp_port=$("$sacli" ConfigQuery 2>/dev/null \
+    | sed -n 's/.*"vpn.server.daemon.udp.port": *"\([0-9]*\)".*/\1/p' \
+    | head -1 || true)
+
+  if [[ -n "$udp_port" ]]; then
+    log "✅ UDP daemon 端口已持久化: ${udp_port}"
+    return 0
+  fi
+
+  warn "配置库缺少 vpn.server.daemon.udp.port，服务重启后 UDP 端口将不再监听。"
+  log "  正在补写配置为 1194 并重启服务..."
+  if "$sacli" --key vpn.server.daemon.udp.port --value 1194 ConfigPut >/dev/null 2>&1 \
+     && "$sacli" start >/dev/null 2>&1; then
+    log "✅ 已补写 UDP 端口 1194"
+    return 0
+  fi
+
+  warn "自动修复失败，请手动执行:"
+  warn "  ${sacli} --key vpn.server.daemon.udp.port --value 1194 ConfigPut && ${sacli} start"
+  return 1
+}
+
+# 检查许可证可用连接数；0 表示客户端连接会被直接拒绝
+check_license() {
+  local sacli="${AS_HOME}/scripts/sacli"
+  [[ -x "$sacli" ]] || return 0
+
+  local usage limit
+  usage=$("$sacli" LicUsage 2>/dev/null | tr -d ' \n' || true)
+  limit=$(printf '%s' "$usage" | sed -n 's/.*,\([0-9][0-9]*\).*/\1/p' || true)
+
+  if [[ -z "$limit" ]]; then
+    warn "无法读取许可证状态，跳过检查。"
+    return 0
+  fi
+
+  if [[ "$limit" -eq 0 ]]; then
+    warn "许可证允许的连接数为 0，客户端连接会被拒绝（AUTH_FAILED: license failure）！"
+    warn "  常见原因：激活了 'zero connections' 类型的密钥。"
+    warn "  回落到免费额度(2 个连接)可执行:"
+    warn "    ${sacli} DeactivateSubscription"
+    return 1
+  fi
+
+  log "✅ 许可证可用连接数: ${limit}"
+  return 0
+}
+
 verify_deployment() {
   local ok=true
 
@@ -513,6 +572,9 @@ verify_deployment() {
     warn "openvpnas 服务未运行，请执行: systemctl status openvpnas"
     ok=false
   fi
+
+  # 先确认 UDP 配置已持久化（可能触发一次重启），再做端口检查
+  ensure_udp_daemon || ok=false
 
   local listeners=""
   if command -v ss >/dev/null 2>&1; then
@@ -527,6 +589,13 @@ verify_deployment() {
     warn "未检测到 943/443/1194 端口监听，服务可能仍在初始化。"
     ok=false
   fi
+
+  if [[ "$listeners" != *":1194"* ]]; then
+    warn "UDP 1194 未监听，客户端可能无法通过默认 UDP 方式连接。"
+    ok=false
+  fi
+
+  check_license || ok=false
 
   [[ "$ok" == true ]]
 }
