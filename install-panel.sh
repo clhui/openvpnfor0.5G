@@ -205,6 +205,26 @@ install_panel_bin() {
   install -m 0755 "$tmp" "$PANEL_BIN"
   rm -f "$tmp"
   log "面板已安装到 $PANEL_BIN"
+
+  install_full_profile_script
+}
+
+# 「生成 100% 全量版」按钮依赖这个脚本，缺了按钮会报错，所以装上（失败不致命）
+install_full_profile_script() {
+  local dst="/usr/local/sbin/build_full_profile.py" src tmp
+  for src in "$PWD/scripts/build_full_profile.py" \
+             "$(dirname "${BASH_SOURCE[0]:-/dev/null}")/scripts/build_full_profile.py"; do
+    [[ -f "$src" ]] || continue
+    install -m 0755 "$src" "$dst" && { log "全量配置生成脚本: $dst"; return 0; }
+  done
+  tmp=$(mktemp /tmp/build_full_profile.XXXXXX) || return 1
+  if curl -fsSL --retry 2 --connect-timeout 15 -o "$tmp" \
+        "${PANEL_RAW_BASE}/scripts/build_full_profile.py" 2>/dev/null; then
+    install -m 0755 "$tmp" "$dst" && { log "全量配置生成脚本: $dst"; rm -f "$tmp"; return 0; }
+  fi
+  rm -f "$tmp"
+  warn "没拿到 build_full_profile.py，面板上的「生成 100% 全量版」会不可用（其余功能不受影响）"
+  return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -483,7 +503,7 @@ do_uninstall() {
   rm -f "$PANEL_UNIT"
   systemctl daemon-reload 2>/dev/null || true
 
-  rm -f "$PANEL_BIN" "$DNSMASQ_BASE" "$DNSMASQ_CONF"
+  rm -f "$PANEL_BIN" "/usr/local/sbin/build_full_profile.py" "$DNSMASQ_BASE" "$DNSMASQ_CONF"
   systemctl restart dnsmasq 2>/dev/null || true
 
   if [[ -f "$OVPN_SERVER_CONF" ]]; then
