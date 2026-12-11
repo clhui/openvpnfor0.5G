@@ -1,0 +1,16 @@
+install-panel.sh
+  h_9568cc188b5fde 370-371
+openvpn-panel.py
+  h_9568cc188b5fde 44,48,149-214,682-693,811-814,820-821,1236-1237,1300-1315,1401-1405,1650-1651,1722-1777,1798-1804
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b9503994eea42f015d9783227c38e39900422488",
+  "prompts": {},
+  "humans": {
+    "h_9568cc188b5fde": {
+      "author": "chenlinhui7 <chenlinhui7@jd.com>"
+    }
+  }
+}
