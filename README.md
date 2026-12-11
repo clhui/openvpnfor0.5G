@@ -470,27 +470,68 @@ python3 scripts/build_full_profile.py shared.ovpn shared-100.ovpn
 OpenVPN 会当主机名去解析然后静默丢弃）。服务端推送的路由会被忽略，弱网下握手只发 1 条
 `PUSH_REPLY`，不会卡在 331 条控制消息上。
 
-**手机端有 256KB 硬限制**。OpenVPN Connect（iOS / Android）对单个配置文件大小封顶 256KB，
-330KB 会直接报 `The file size exceeds the limit of 256 KB`，导入都进不去。所以给手机用的版本
-要按体积预算裁一下：
+**OpenVPN Connect 装不进去，这是客户端的硬限制。** OpenVPN Connect（Windows / macOS / iOS /
+Android，全部基于 ovpn3 核心）对 profile 有两道检查：
+
+- 文件字节数 ≤ 256KB，超了报 `The file size exceeds the limit of 256 KB`；
+- **解析后**的 profile 体积 ≤ 262144 字节（`ProfileParseLimits::MAX_PROFILE_SIZE`），超了报
+  `ERR_INVALID_CONFIG: option_error: profile is too large`。
+
+第二道才是真正的墙，算法在 `openvpn/common/options.hpp` 的 `OptionList::parse_from_config`：先
+`add_string(整段文本)`，再每个选项 `+64`（`OPT_OVERHEAD`）、每个参数 `+16`（`TERM_OVERHEAD`）。
+所以一条 `route 1.0.1.0 255.255.255.0 net_gateway` 计 **168 字节**（整行 40 字节 + 64 + 4×16，
+指令名 `route` 本身也算一个参数）。
+
+7456 条 = **1267KB**，是上限的 4.8 倍。因此**把文件压到 73KB 也没用**——文件过了第一道检查，
+解析时照样超限，真机三轮实测（330KB、239KB、73KB）全部报同一个错。
+
+按这套计费，OpenVPN Connect 能容纳的路由上限只有 **约 1509 条（覆盖 98.3%）**，比服务端推送的
+`/20`（1979 条 / 98.87%）**还少**。也就是说，在 Connect 上把路由写进配置，精度反而更低。
+
+推送走的是另一条通道（`MAX_PUSH_SIZE = 786432`，不受 profile 限制），各精度实际推送量与
+PUSH_REPLY 控制消息条数（每条约 21 条路由）：
+
+| 服务端精度 | 路由条数 | 推送体积 | 覆盖地址 | PUSH_REPLY 条数 | 能否推送 |
+|---|---|---|---|---|---|
+| `/20`（当前） | 1979 | 302KB | 98.870% | ≈95 | ✅ 弱网也稳 |
+| `/21` | 2677 | 409KB | 99.273% | ≈128 | ✅ |
+| `/22` | 4489 | 689KB | 99.797% | ≈214 | ✅ 接近上限 |
+| `/23` | 5302 | 814KB | 99.915% | ≈253 | ❌ 超 768KB |
+
+**结论：用 2.8KB 的标准版，路由交给服务端 push。** `--max-kb` 只在「push 反复超时、宁可牺牲
+精度也要把路由写死在本地」时才有意义，代价是精度比 `/20` 还低：
+
+| 计费预算 | 条数 | 文件大小 | 覆盖原始清单地址 |
+|---|---|---|---|
+| 256KB（上限） | 1479 | 65KB | 98.24% |
+| 240KB | 1376 | 61KB | 98.02% |
+| 220KB | 1264 | 56KB | 97.74% |
 
 ```bash
-python3 scripts/build_full_profile.py shared.ovpn shared-phone.ovpn --max-kb=240
+python3 scripts/build_full_profile.py shared.ovpn shared-phone.ovpn --max-kb=256
 ```
 
-实测产物 **239KB / 5475 条 / 覆盖 99.928%**，能正常导入并连接。裁剪是按前缀从粗到细保留的，
-丢掉的是零碎的 `/24`（这些地址改走 VPN，慢一点但通），不是随机砍。各精度的取舍：
+若要更高的覆盖率，正确做法是**提高服务端 push 精度**，而不是加大客户端配置：
 
-| 保留前缀 | 条数 | 路由体积 | 覆盖原始清单地址 |
-|---|---|---|---|
-| `≤/16` | 828 | 33KB | 95.175% |
-| `≤/20` | 1979 | 84KB | 98.870% |
-| `≤/22` | 4489 | 193KB | 99.797% |
-| `≤/23` | 5302 | 229KB | 99.915% |
-| `≤/24` | 6425 | 278KB | 99.996%（超限） |
-| 全部 | 7456 | 327KB | 100%（超限） |
+```bash
+# 只保留 /22 及更粗的网段（4489 条 / 99.797%，仍在 768KB 推送上限内）
+sed -i 's/^ROUTE_MAX_PREFIX=.*/ROUTE_MAX_PREFIX=22/' /etc/openvpn/ce-install.conf
+openvpn-ce.sh apply-routes
+```
 
-桌面端（Tunnelblick / OpenVPN GUI / NetworkManager）没有这个限制，可以直接用 330KB 的全量版。
+各前缀精度的完整对照（解析计费含 8.3KB 固定开销）：
+
+| 保留前缀 | 条数 | 路由文本 | 解析计费 | 覆盖地址 |
+|---|---|---|---|---|
+| `≤/16` | 828 | 36KB | 145KB | 95.175% |
+| `≤/18` | 1195 | 52KB | 207KB | 97.586% |
+| `≤/20` | 1979 | 86KB | 339KB | 98.870%（超限，只能靠 push） |
+| `≤/22` | 4489 | 196KB | 763KB | 99.797%（超限） |
+| `≤/24` | 6425 | 281KB | 1089KB | 99.996%（超限） |
+| 全部 | 7456 | 329KB | 1267KB | 100%（超限） |
+
+桌面端要看用的是哪个客户端：**OpenVPN GUI / Tunnelblick / NetworkManager 是 C 实现，没有这道
+限制**，330KB 全量版可以直接用；**OpenVPN Connect 桌面版基于同一套 ovpn3，同样装不进 330KB**。
 
 ## 管理面板
 
