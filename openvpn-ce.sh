@@ -114,6 +114,12 @@ USERS_FILE="/etc/openvpn/ce-users.conf"
 NOPASS_FILE="/etc/openvpn/ce-nopass.conf"
 # 明文密码库，只给「生成免登录配置」用；服务端校验永远走 ce-users.conf 的哈希
 SECRETS_FILE="/etc/openvpn/ce-secrets.conf"
+# 共享证书名单：列在这里的证书 CN 对应「一份配置多端共用」。
+# 共用证书时，登录用户名不可能等于 CN，所以对名单里的 CN 放宽
+# 「用户名 == CN」这条校验 —— 但账号密码本身仍逐个校验。
+SHARED_FILE="/etc/openvpn/ce-shared.conf"
+# 共享配置用的固定证书名，所有设备共用同一张证书
+SHARED_CN="shared"
 
 # ---------------------------------------------------------------------------
 log()  { printf '%s\n' "$*"; }
@@ -125,6 +131,8 @@ usage() {
 用法:
   openvpn-ce.sh install [选项]      安装服务端
   openvpn-ce.sh add-client <名称> [天数] [--nopass]   新增客户端（默认 365 天）
+  openvpn-ce.sh shared [天数] [--nopass]  导出共享配置：一份 .ovpn 多台设备共用
+                                   （自动开启 duplicate-cn；默认沿用当前认证方式）
   openvpn-ce.sh list                列出客户端（到期时间、免密/密码状态）
   openvpn-ce.sh renew <名称> [天数]  续期：重新签发证书并重新导出配置
   openvpn-ce.sh passwd <名称> <密码>  设置客户端连接密码
@@ -334,6 +342,10 @@ import sys
 
 USERS_FILE = "/etc/openvpn/ce-users.conf"
 NOPASS_FILE = "/etc/openvpn/ce-nopass.conf"
+# 共享证书名单。列在这里的 CN 是「一份配置多设备共用」的那张证书：
+# 用户名不再要求等于 CN（否则所有设备只能填同一个用户名，没法分人管理），
+# 但账号密码仍然逐个校验，所以谁连、什么时候连都能查，也能单独停某个账号。
+SHARED_FILE = "/etc/openvpn/ce-shared.conf"
 # 明文密码库：只给「生成免登录配置」用（服务端校验永远走哈希）。
 # 0600 root，OpenVPN 以 nobody 运行时读不到也不需要读。
 SECRETS_FILE = "/etc/openvpn/ce-secrets.conf"
@@ -438,6 +450,39 @@ def save_nopass(names):
     os.replace(tmp, NOPASS_FILE)
 
 
+def load_shared():
+    """共享证书名单，返回小写 CN 的集合"""
+    names = set()
+    try:
+        with open(SHARED_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    names.add(line.lower())
+    except OSError:
+        pass
+    return names
+
+
+def save_shared(names):
+    d = os.path.dirname(SHARED_FILE)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = SHARED_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("# 由 openvpn-ce 管理，一行一个 CN：这些证书允许多人/多端共用\n")
+        for name in sorted(names):
+            f.write("%s\n" % name)
+    os.chmod(tmp, 0o640)
+    gid = _vpn_gid()
+    if gid >= 0:
+        try:
+            os.chown(tmp, 0, gid)
+        except OSError:
+            pass
+    os.replace(tmp, SHARED_FILE)
+
+
 def _vpn_gid():
     try:
         import grp
@@ -504,9 +549,12 @@ def do_check(path):
     if not user or not password:
         return 1
 
-    # 用户名必须与证书 CN 一致，避免「拿 A 的证书 + B 的密码」拼着用
+    # 用户名必须与证书 CN 一致，避免「拿 A 的证书 + B 的密码」拼着用。
+    # 共享证书是例外：一张证书发给多台设备/多个人，用户名不可能都等于 CN，
+    # 此时退回「账号密码本身必须有效」，各账号仍可单独停用。
     if cn and user.lower() != cn.lower():
-        return 1
+        if cn.lower() not in load_shared():
+            return 1
 
     stored = lookup(load_users(), user)
     if not stored:
@@ -581,6 +629,28 @@ def main():
         for name in sorted(load_nopass()):
             print(name)
         return 0
+    if cmd == "shared":
+        if len(args) < 2:
+            print("用法: shared <名称>", file=sys.stderr)
+            return 2
+        names = load_shared()
+        names.add(args[1].lower())
+        save_shared(names)
+        print("OK")
+        return 0
+    if cmd == "shared-del":
+        if len(args) < 2:
+            print("用法: shared-del <名称>", file=sys.stderr)
+            return 2
+        names = load_shared()
+        names.discard(args[1].lower())
+        save_shared(names)
+        print("OK")
+        return 0
+    if cmd == "shared-list":
+        for name in sorted(load_shared()):
+            print(name)
+        return 0
     return do_check(cmd)
 
 
@@ -604,6 +674,13 @@ PYEOF
   fi
   chgrp "$(vpn_group_name)" "$NOPASS_FILE" 2>/dev/null || true
   chmod 640 "$NOPASS_FILE"
+
+  # 共享证书名单：同样 0640 + VPN 运行组
+  if [[ ! -f "$SHARED_FILE" ]]; then
+    printf '# 由 openvpn-ce 管理，一行一个允许「一份配置多端共用」的证书 CN\n' > "$SHARED_FILE"
+  fi
+  chgrp "$(vpn_group_name)" "$SHARED_FILE" 2>/dev/null || true
+  chmod 640 "$SHARED_FILE"
 
   # 明文密码库：只用于生成免登录配置。0600 root，刻意不让 nogroup 读——
   # OpenVPN 校验密码只用哈希（ce-users.conf），不需要这份
@@ -691,6 +768,10 @@ tls-crypt ${EASYRSA_DIR}/pki/ta.key
 ${auth_conf}
 
 server ${VPN_NET} ${VPN_NETMASK}
+# 允许同一张客户端证书多端同时在线。默认 OpenVPN 只认一个 CN 的一条连接，
+# 新连接进来会把旧连接踢掉 —— 共用一份配置（手机 + 电脑 + 平板）必然撞上这条，
+# 表现就是「一台连上，另一台把它顶下线」。各设备仍会分到不同的 tun IP。
+duplicate-cn
 ifconfig-pool-persist ${SERVER_DIR}/ipp.txt
 
 ${gw_push}
@@ -1067,6 +1148,96 @@ EOF
 
   chmod 600 "$out"
   log "✅ 客户端配置已生成: ${out}"
+}
+
+# ---------------------------------------------------------------------------
+# 共享配置：一次导出，多台设备共用
+# ---------------------------------------------------------------------------
+# 为什么不能直接复制某个客户端的 .ovpn 给第二台设备用：服务端默认只允许
+# 一个 CN 一条连接，第二台连上会把第一台踢下线。duplicate-cn 关掉这个限制，
+# 之后同一张证书的多条连接各自分到一个 tun IP，互不干扰。
+ensure_duplicate_cn() {
+  local conf="${SERVER_DIR}/server.conf"
+  [[ -f "$conf" ]] || return 1
+  grep -qE '^[[:space:]]*duplicate-cn([[:space:]]|$)' "$conf" && return 1
+  if grep -qE '^server[[:space:]]' "$conf"; then
+    awk '{print} /^server[[:space:]]/ && !done {print "duplicate-cn"; done=1}' \
+      "$conf" > "${conf}.new" && mv "${conf}.new" "$conf"
+  else
+    printf '\nduplicate-cn\n' >> "$conf"
+  fi
+  chmod 600 "$conf"
+  return 0
+}
+
+cmd_shared() {
+  local days="$CLIENT_DAYS" nopass=0 a
+  for a in "$@"; do
+    case "$a" in
+      --nopass) nopass=1 ;;
+      --days=*) days="${a#--days=}" ;;
+      ""|*[!0-9]*) ;;
+      *) days="$a" ;;
+    esac
+  done
+  [[ "$days" =~ ^[0-9]+$ && "$days" -ge 1 && "$days" -le 3650 ]] \
+    || die "有效期必须是 1-3650 天，收到: ${days}"
+  [[ -f "$AUTH_SCRIPT" ]] || write_auth_script
+  # 老版本安装的认证脚本没有 shared 子命令，直接调用必然失败；
+  # 用功能标记判断，缺了就现场重写一份
+  if ! grep -q 'shared-list' "$AUTH_SCRIPT" 2>/dev/null; then
+    log "认证脚本是旧版本，正在更新 ..."
+    write_auth_script
+  fi
+
+  local changed=0
+  if ensure_duplicate_cn; then changed=1; fi
+
+  if [[ "$nopass" == 1 ]]; then
+    python3 "$AUTH_SCRIPT" nopass "$SHARED_CN" >/dev/null || die "写入免密名单失败"
+  else
+    # 之前用过 --nopass 的要清掉，否则改回密码模式后仍会被免密放行
+    python3 "$AUTH_SCRIPT" nopass-del "$SHARED_CN" >/dev/null 2>&1 || true
+  fi
+
+  if [[ "$AUTH_MODE" == "on" && "$nopass" != 1 ]]; then
+    # 共用证书时用户名不可能等于 CN，必须登记后才能通过那条校验
+    python3 "$AUTH_SCRIPT" shared "$SHARED_CN" >/dev/null || die "写入共享证书名单失败"
+  fi
+
+  build_client "$SHARED_CN" "$days"
+
+  # 除了「刚写入」，还要覆盖「上次写进去了但没来得及重启」的情况：
+  # 配置比服务启动时间新，说明 duplicate-cn 还没生效
+  local need_restart=0
+  if [[ "$changed" == 1 ]]; then need_restart=1; fi
+  local conf_ts svc_ts
+  conf_ts=$(stat -c %Y "${SERVER_DIR}/server.conf" 2>/dev/null || echo 0)
+  svc_ts=$(systemctl show -p ActiveEnterTimestampValue --value \
+             openvpn-server@server.service 2>/dev/null)
+  [[ -n "$svc_ts" ]] && svc_ts=$(date -d "$svc_ts" +%s 2>/dev/null || echo 0) || svc_ts=0
+  [[ "${conf_ts:-0}" -gt "${svc_ts:-0}" ]] && need_restart=1
+
+  if [[ "$need_restart" == 1 ]]; then
+    if systemctl restart openvpn-server@server.service >/dev/null 2>&1; then
+      log "✅ 已开启 duplicate-cn 并重启服务（同一证书可多端同时在线）"
+    else
+      warn "duplicate-cn 已写入，但服务重启失败：systemctl restart openvpn-server@server"
+    fi
+  fi
+
+  log ""
+  log "共享配置：${CLIENT_DIR}/${SHARED_CN}.ovpn"
+  if [[ "$AUTH_MODE" == "on" && "$nopass" != 1 ]]; then
+    log "  用法：这一个文件装到所有设备；连接时用户名密码填自己的账号"
+    log "        （面板上设过密码的任意账号都行，用户名不必等于证书名）"
+    log "  停用某人：openvpn-ce.sh passwd-del <用户名>"
+    log "  全部换掉：openvpn-ce.sh revoke ${SHARED_CN}（所有设备同时失效）"
+  else
+    log "  用法：这一个文件装到所有设备，导入即可连，不用账号密码"
+    log "  ⚠️  文件本身就是通行证，谁拿到都能连。泄露后执行"
+    log "      openvpn-ce.sh revoke ${SHARED_CN} 让全部设备一起失效。"
+  fi
 }
 
 cert_end_date() {
@@ -1689,6 +1860,7 @@ main() {
                  build_client "${_pos[0]}" "${_pos[1]:-}"
                  [[ "$_np" == 1 ]] && set_client_nopass "${_pos[0]}" || true ;;
     list)        load_state; log "客户端列表:"; list_clients ;;
+    shared)      load_state; cmd_shared "$@" ;;
     renew)       load_state; [[ $# -ge 1 ]] || die "用法: renew <名称> [天数]"
                  renew_client "$1" "${2:-}" ;;
     passwd)      load_state; [[ $# -ge 2 ]] || die "用法: passwd <名称> <密码>"

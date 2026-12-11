@@ -494,6 +494,15 @@ def create_client(cfg, name, days=None):
 def renew_client(cfg, name, days):
     return _run_ce(cfg, ["renew", name, str(days)], timeout=180)
 
+def make_shared(cfg, days=None, nopass=False):
+    """导出共享配置：一份 .ovpn 装到所有设备（服务端自动开启 duplicate-cn）"""
+    args = ["shared"]
+    if days:
+        args.append(str(days))
+    if nopass:
+        args.append("--nopass")
+    return _run_ce(cfg, args, timeout=180)
+
 
 def revoke_client(cfg, name):
     return _run_ce(cfg, ["revoke", name], timeout=120)
@@ -1439,6 +1448,13 @@ def card_clients(cfg, clients):
 
             confirm = html.escape("吊销 %s 后该配置立即失效，确定？" % c["name"],
                                   quote=True)
+            if c["name"] == "shared":
+                shown = ('%s <span class="tag on">共享</span>' % name)
+                confirm = html.escape(
+                    "吊销共享配置会让所有装了这份文件的设备同时掉线，确定？",
+                    quote=True)
+            else:
+                shown = name
             trs.append(
                 '<tr><td><b>%s</b><div class=hint style="margin:2px 0 0">%d B</div></td>'
                 '<td>%s</td><td>%s</td>'
@@ -1453,7 +1469,7 @@ def card_clients(cfg, clients):
                 'onsubmit="return confirm(&quot;%s&quot;)">'
                 '<input type=hidden name=name value="%s">'
                 '<button class="danger">吊销</button></form>%s</td></tr>'
-                % (name, c["size"], exp, pw, q, q, name, confirm, name, detail))
+                % (shown, c["size"], exp, pw, q, q, name, confirm, name, detail))
 
         table = ("<table><tr><th>客户端</th><th>到期</th><th>认证</th><th></th></tr>"
                  "%s</table>" % "".join(trs))
@@ -1479,10 +1495,29 @@ def card_clients(cfg, clients):
         mode_hint = ('开启后 .ovpn 会重新生成，旧配置立即失效，需要重新下载。'
                      '没设密码的客户端会连不上，开启前先把密码设好。')
 
+    has_shared = os.path.isfile(os.path.join(cfg["clients_dir"], "shared.ovpn"))
+    shared_hint = ("一份文件装到所有设备，多台同时在线不会互相顶掉。"
+                   + ("连接时用户名密码填自己的账号（面板上设过密码的任一账号）。"
+                      if auth_on else "导入即可连，不需要账号密码。"))
+    shared_block = (
+        '<div style="margin-top:14px;padding:12px 14px;border:1px solid var(--line);'
+        'border-radius:8px;background:#fafbfc">'
+        '<div style="font-size:13px;font-weight:600;margin-bottom:4px">'
+        '共享配置 <span class="tag">一份多端</span></div>'
+        '<div class="hint" style="margin:0 0 8px">%s</div>'
+        '<div class="row">%s'
+        '<form method=post action="/clients/shared">'
+        '<button class="primary">%s</button></form>'
+        '</div></div>'
+        % (shared_hint,
+           ('<a class="btn" href="/download/shared">下载共享配置</a>'
+            if has_shared else ''),
+           "重新生成共享配置" if has_shared else "生成共享配置"))
+
     return (
         '<div class="card">'
         '<h2>客户端配置 <span class="tag">%s</span></h2>'
-        '%s'
+        '%s%s'
         '<div class="row" style="margin-top:14px">'
         '<a class="btn" href="/download-all">打包下载全部（.tar.gz）</a>'
         '<span class="hint" style="margin:0">一次拿全，解压后逐个导入</span>'
@@ -1507,7 +1542,7 @@ def card_clients(cfg, clients):
         '生成一次性链接，<code>openvpn-panel.py --bundle</code> 打包到 /root 供 scp。</div>'
         '</div>'
         % ("证书 + 密码" if auth_on else "autologin · 无需账号密码",
-           table, mode_tag, toggle, mode_hint))
+           table, shared_block, mode_tag, toggle, mode_hint))
 
 
 def card_online(cfg, online):
@@ -2409,6 +2444,16 @@ class Handler(BaseHTTPRequestHandler):
         ip = self.client_ip()
 
         # ---------- 客户端 ----------
+        if path == "/clients/shared":
+            ok, out = make_shared(cfg)
+            audit(cfg, ip, "client-shared", "ok" if ok else out[-80:])
+            if not ok:
+                self.go("err", "生成失败: " + out)
+                return
+            self.go("msg", "共享配置已生成：一份 shared.ovpn 可以装到所有设备，"
+                           "同时在线不会互相顶掉。点「下载共享配置」取走。")
+            return
+
         if path == "/clients/new":
             name = form.get("name", "").strip()
             if not CLIENT_NAME_RE.match(name):

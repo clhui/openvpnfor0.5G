@@ -310,6 +310,7 @@ sudo bash openvpn-ce.sh install --split china-direct --clients phone,laptop
 |---|---|
 | `install` | 部署服务端 |
 | `add-client <名称> [天数]` | 新增客户端（默认 365 天；同名会重新导出配置） |
+| `shared [天数] [--nopass]` | 导出共享配置：一份 `.ovpn` 多台设备共用（自动开启 `duplicate-cn`） |
 | `list` | 列出客户端：状态、到期时间、剩余天数、是否设了密码 |
 | `renew <名称> [天数]` | 续期：重新签发证书并重新导出配置（旧配置立即失效） |
 | `passwd <名称> <密码>` | 设置客户端连接密码 |
@@ -412,6 +413,84 @@ phone
 认证脚本是 `/usr/local/sbin/openvpn-ce-auth.py`，密码用 PBKDF2-SHA256 存在
 `/etc/openvpn/ce-users.conf`（`0640 root:nogroup`——因为 OpenVPN 降权后是以
 `nobody` 身份执行校验脚本的，权限收太紧会直接认证失败）。
+
+### 一份配置多端共用（shared）
+
+默认每个客户端一张证书，一份 `.ovpn` 只适合一台设备。想「导出一份，手机 / 电脑 / 平板都装它」，
+卡点不是复制文件，而是服务端那条默认规则：**同一个证书名只允许一条连接**，第二台连上会把
+第一台顶下线。所以「共用」要同时满足两件事——同一张客户端证书 + 服务端 `duplicate-cn`。
+（`tls-crypt` 密钥本来就是全体客户端共用的，不是限制点。）
+
+```bash
+openvpn-ce.sh shared            # 生成共享配置，沿用当前认证方式
+openvpn-ce.sh shared 730        # 指定有效期
+openvpn-ce.sh shared --nopass   # 免密版：导入即可连，不问账号密码
+```
+
+产物是 `/root/openvpn-clients/shared.ovpn`，一份文件装到所有设备。脚本会自动：
+
+- 在 `server.conf` 里补 `duplicate-cn`（已存在就跳过；补了会重启一次服务）
+- 签发或复用 `shared` 这张客户端证书
+- 认证开着的时候，把 `shared` 登记进 `/etc/openvpn/ce-shared.conf`
+
+最后一步是必须的：共用证书后各设备的登录用户名不可能都等于证书 CN，而认证脚本默认要求
+「用户名 == CN」来防止「拿 A 的证书 + B 的密码」拼着用。共享名单里的 CN 放开这条限制，
+但**账号密码仍然逐个校验**——所以谁连过、连了几台都查得到，也能单独停某个人：
+
+```bash
+openvpn-ce.sh passwd-del pc     # pc 这个账号停用，其他人不受影响
+openvpn-ce.sh revoke shared     # 所有装了共享配置的设备一起失效
+```
+
+每台设备仍会分到不同的隧道 IP（`10.8.0.4` / `.5` / `.6` 这样），互不冲突。
+
+两种模式怎么选：
+
+| 模式 | 命令 | 代价 |
+|---|---|---|
+| 带账号 | `shared` | 每台设备第一次要输一次账号密码 |
+| 免密 | `shared --nopass` | 文件本身就是通行证，转发出去谁都能连 |
+
+免密版适合「都是自己的设备」；万一文件外泄，只能 `revoke shared` 让所有设备一起作废。
+要发给别人就用带账号的版本。
+
+面板上对应「客户端配置 → 共享配置」区块，一键生成、一键下载；客户端表里那一行标着「共享」，
+吊销时的确认语也会提示「所有装了这份文件的设备同时掉线」。
+
+#### 想要 100% 完整分流
+
+`shared.ovpn` 的路由是服务端推送的（当前精度）。要 7456 条全量、不依赖推送，就把路由写进配置：
+
+```bash
+# 清单默认取安装时落盘的 /etc/openvpn/ce-cn-cidrs.txt
+python3 scripts/build_full_profile.py shared.ovpn shared-100.ovpn
+```
+
+生成的文件约 **330KB**，里面是 `route-nopull` + 7456 条点分掩码路由（写成 `x.x.x.0/24` 无效，
+OpenVPN 会当主机名去解析然后静默丢弃）。服务端推送的路由会被忽略，弱网下握手只发 1 条
+`PUSH_REPLY`，不会卡在 331 条控制消息上。
+
+**手机端有 256KB 硬限制**。OpenVPN Connect（iOS / Android）对单个配置文件大小封顶 256KB，
+330KB 会直接报 `The file size exceeds the limit of 256 KB`，导入都进不去。所以给手机用的版本
+要按体积预算裁一下：
+
+```bash
+python3 scripts/build_full_profile.py shared.ovpn shared-phone.ovpn --max-kb=240
+```
+
+实测产物 **239KB / 5475 条 / 覆盖 99.928%**，能正常导入并连接。裁剪是按前缀从粗到细保留的，
+丢掉的是零碎的 `/24`（这些地址改走 VPN，慢一点但通），不是随机砍。各精度的取舍：
+
+| 保留前缀 | 条数 | 路由体积 | 覆盖原始清单地址 |
+|---|---|---|---|
+| `≤/16` | 828 | 33KB | 95.175% |
+| `≤/20` | 1979 | 84KB | 98.870% |
+| `≤/22` | 4489 | 193KB | 99.797% |
+| `≤/23` | 5302 | 229KB | 99.915% |
+| `≤/24` | 6425 | 278KB | 99.996%（超限） |
+| 全部 | 7456 | 327KB | 100%（超限） |
+
+桌面端（Tunnelblick / OpenVPN GUI / NetworkManager）没有这个限制，可以直接用 330KB 的全量版。
 
 ## 管理面板
 
