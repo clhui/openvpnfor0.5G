@@ -1341,12 +1341,14 @@ def card_clients(cfg, clients):
                 '<input type=hidden name=name value="%s">'
                 '<input type=password name=password placeholder="要写进配置的密码" '
                 'style="flex:1;min-width:120px">'
-                '<button class="primary">写入配置（免登录）</button>'
+                '<button class="primary" name="download" value="1">写入并下载</button>'
+                '<button>只写入</button>'
                 '<button name="action" value="clear">移除</button>'
                 '</form>'
                 '<div class="hint" style="margin:4px 0 0">'
                 '写进配置后这个文件本身就能连，不再弹登录框；密码仍由服务端校验，'
-                '改密码旧文件立即失效。</div>'
+                '改密码旧文件立即失效。'
+                '「写入并下载」会直接给你免登录版的 .ovpn。</div>'
                 '<form method=post action="/clients/passwd" class="row" '
                 'style="margin-top:8px">'
                 '<input type=hidden name=name value="%s">'
@@ -2228,11 +2230,20 @@ class Handler(BaseHTTPRequestHandler):
             ok, out = embed_client_password(cfg, name, password)
             audit(cfg, ip, "client-embed", "%s -> %s"
                   % (name, "ok" if ok else out[-80:]))
-            if ok:
-                self.go("msg", "%s 的凭据已写进配置，下载后直接导入即可连，"
-                               "不再弹登录框" % name)
-            else:
+            if not ok:
                 self.go("err", "写入失败: " + out)
+                return
+            # 直接要文件：写完之后立刻发一次性链接，浏览器当场下载
+            if form.get("download") == "1":
+                try:
+                    token = issue_token(name)
+                except OSError as e:
+                    self.go("err", "配置已写好，但生成下载链接失败: %s" % e)
+                    return
+                self.redirect("/d/%s" % token)
+                return
+            self.go("msg", "%s 的凭据已写进配置，下载后直接导入即可连，"
+                           "不再弹登录框" % name)
             return
 
         if path == "/clients/nopass":
