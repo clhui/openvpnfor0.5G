@@ -9,6 +9,15 @@
 
 ## 2026-12-12
 
+### 修复：选 100% 精度后面板空白（ERR_EMPTY_RESPONSE）
+
+- `修复` `card_precision` 的超限提示串里有字面量 `100%`，它本身又在做 `%` 格式化，
+  Python 把 `% 清` 当成格式符，抛 `ValueError: unsupported format character`。
+  表现是**首页整页 500**，浏览器显示 `217.217.233.74 未发送任何数据 ERR_EMPTY_RESPONSE`
+  ——因为异常发生在写响应头之前，连接被直接关掉。改成 `100%%`。
+- `新增` `Handler._guard()`：`do_GET` / `do_POST` 统一兜一层异常，出错时返回 500 页面
+  并把 traceback 打到 stderr（`journalctl -u openvpn-panel`），不再给浏览器一个空响应。
+
 ### 面板：分流精度实测值 + 100% 全量版按钮
 
 - `修复` 精度卡片原来写着「路由走服务端 push，选 100% 也不会撑大客户端配置」——**这是错的**。

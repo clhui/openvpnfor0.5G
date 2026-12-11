@@ -1804,7 +1804,7 @@ def card_precision(cfg):
     if s and not s["ok"]:
         warn = ('<div class="msg err" style="margin:12px 0 0">'
                 '当前 /%d 要推送 %.0fKB，超过客户端 768KB 上限（MAX_PUSH_SIZE）。'
-                'OpenVPN Connect 会卡在握手阶段——这就是「100% 清单连不上」的原因。'
+                'OpenVPN Connect 会卡在握手阶段——这就是「100%% 清单连不上」的原因。'
                 '建议改成 /22（%.0fKB）。</div>'
                 % (cur, s["kb"], (stats.get(22) or {}).get("kb", 0)))
     else:
@@ -2332,6 +2332,32 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- GET ----
     def do_GET(self):
+        self._guard(self._handle_GET)
+
+    def _guard(self, fn):
+        """兜住渲染异常：出错时回 500 页面，不要给浏览器一个空响应"""
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            import traceback
+            tb = traceback.format_exc()
+            sys.stderr.write("[panel] 未捕获异常:\n" + tb)
+            sys.stderr.flush()
+            try:
+                self.send_html(
+                    "<!doctype html><meta charset=utf-8>"
+                    "<div style='font-family:-apple-system,sans-serif;padding:28px 32px'>"
+                    "<h2 style='margin:0 0 8px'>面板内部错误</h2>"
+                    "<p style='color:#666;margin:0 0 14px'>本页渲染失败，错误已写入日志"
+                    "（journalctl -u openvpn-panel）。其余功能不受影响。</p>"
+                    "<pre style='background:#f6f8fa;border:1px solid #e1e4e8;border-radius:6px;"
+                    "padding:12px;overflow:auto;font-size:12px;line-height:1.5'>"
+                    + html.escape(tb[-1500:]) + "</pre>"
+                    "<p><a href='/'>返回首页</a></p></div>", code=500)
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _handle_GET(self):
         path = urllib.parse.urlparse(self.path).path
         cfg = CFG
 
@@ -2510,6 +2536,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- POST ----
     def do_POST(self):
+        self._guard(self._handle_POST)
+
+    def _handle_POST(self):
         path = urllib.parse.urlparse(self.path).path
         cfg = CFG
 
