@@ -35,9 +35,11 @@ VPN_PUBLIC_IP=${VPN_PUBLIC_IP:-}
 #   foreign      只把列出的国外网段送进 VPN，其余全部直连（配置最小）
 SPLIT_MODE=${SPLIT_MODE:-china-direct}
 # china-direct 模式下只保留前缀长度 ≤ 此值的国内网段。
-# 20 约 2000 条 / 84KB，覆盖 98.9% 的国内 IP 空间；全部 7456 条会到 327KB，
-# 超过 OpenVPN Connect(iOS) 的 256KB 上限而无法导入。设为 0 表示不裁剪。
-ROUTE_MAX_PREFIX=${ROUTE_MAX_PREFIX:-20}
+# 这条路由是服务端 push 给客户端的，不写进 .ovpn，所以限制不在 256KB profile，
+# 而在控制消息条数：下发的路由每 21 条拆成一条 PUSH_REPLY，跨境弱网逐条等 ACK。
+# 21 = 2677 条 / 129 条消息 / 覆盖 99.27%，实测稳定；22 = 219 条消息，实测连不上。
+# 20 是兜底档（95 条消息 / 98.87%）。设为 0 表示不裁剪（需桌面 C 客户端）。
+ROUTE_MAX_PREFIX=${ROUTE_MAX_PREFIX:-21}
 
 # 客户端认证方式:
 #   off  仅证书认证（默认），配置文件谁拿到谁能连
@@ -171,8 +173,9 @@ install 选项:
                       all           全局代理（所有流量走 VPN）
                       china-direct  全部走 VPN，但国内 IP 段直连（推荐）
                       foreign       只代理国外常用站点，其余直连
-  --route-prefix N  china-direct 下只保留前缀 ≤ N 的国内网段，默认 20
-                    （约 2000 条 / 84KB；全部 7456 条会超出 iOS 256KB 上限）
+  --route-prefix N  china-direct 下只保留前缀 ≤ N 的国内网段，默认 21
+                    （2677 条 / 129 条控制消息 / 覆盖 99.3%，实测稳定；
+                     /22 是 4489 条 / 219 条控制消息，弱网易握手超时）
   --route-full      不裁剪，保留全部国内网段（桌面端可用，iOS 会导入失败）
   --stop-as         检测到 Access Server 时停用并禁用（systemctl disable），
                     然后继续安装。会连带关掉 AS 上已有的连接，确认没在用再加

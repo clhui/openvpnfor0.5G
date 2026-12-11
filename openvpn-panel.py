@@ -733,7 +733,7 @@ def read_route_max_prefix(cfg):
                     return int(v) if v.lstrip("-").isdigit() else 0
     except (OSError, ValueError):
         pass
-    return 20
+    return 21
 
 
 def write_route_max_prefix(cfg, value):
@@ -1784,13 +1784,25 @@ def precision_choices(cfg):
         return (prefix, name, desc)
 
     return [
-        fmt(22, "/22 及更粗（推荐上限）", "精细与稳定的平衡"),
-        fmt(21, "/21 及更粗", "比 /20 略准，推送仍轻"),
-        fmt(20, "/20 及更粗（默认）", "弱网最稳"),
+        fmt(21, "/21 及更粗（推荐）", "实测最稳：129 条控制消息"),
+        fmt(20, "/20 及更粗", "弱网兜底：只用 95 条控制消息"),
+        fmt(22, "/22 及更粗", "更准，但要 219 条控制消息，弱网易失败"),
         fmt(16, "/16 及更粗", "很省，小段会误走 VPN"),
         fmt(12, "/12 及更粗", "最省，只适合只看大块直连"),
         fmt(0, "100%（完整清单）", "仅桌面 C 客户端可用"),
     ]
+
+
+# 一条 PUSH_REPLY 大约装 21 条路由，其余是表头与 redirect-gateway/DNS。
+# 这几个档位是 2026-12-12 在真实跨境线路上数出来的，优先用实测值。
+PUSH_MSG_MEASURED = {0: 370, 22: 219, 21: 129, 20: 95}
+
+
+def push_msg_count(prefix, count):
+    """估算要拆成多少条控制消息（决定弱网下能不能握手成功）"""
+    if prefix in PUSH_MSG_MEASURED:
+        return PUSH_MSG_MEASURED[prefix]
+    return max(1, int(round(count / 20.7)))
 
 
 def card_precision(cfg):
@@ -1802,20 +1814,32 @@ def card_precision(cfg):
         opts += ('<option value="%d"%s>%s — %s</option>'
                  % (val, sel, html.escape(name), html.escape(desc)))
     s = stats.get(cur) or {}
+    curlab = "100%" if cur == 0 else "/%d" % cur
     if s and not s["ok"]:
+        alt = stats.get(21) or {}
         warn = ('<div class="msg err" style="margin:12px 0 0">'
-                '当前 /%d 要推送 %.0fKB，超过客户端 768KB 上限（MAX_PUSH_SIZE）。'
+                '当前 %s 要推送 %.0fKB，超过客户端 768KB 上限（MAX_PUSH_SIZE）。'
                 'OpenVPN Connect 会卡在握手阶段——这就是「100%% 清单连不上」的原因。'
-                '建议改成 /22（%.0fKB）。</div>'
-                % (cur, s["kb"], (stats.get(22) or {}).get("kb", 0)))
+                '建议改成 /21（%.0fKB / %d 条控制消息）。</div>'
+                % (curlab, s["kb"], alt.get("kb", 0),
+                   push_msg_count(21, alt.get("count", 0))))
+    elif cur and cur > 21:
+        warn = ('<div class="msg err" style="margin:12px 0 0">'
+                '当前 %s 体积没超限，但要拆成 <b>约 %d 条控制消息</b>（每 21 条路由一条），'
+                '全部走可靠控制通道、逐条等 ACK。弱网下实测 /22 就是这样反复重连、连不上。'
+                '建议改成 /21（%d 条控制消息）。</div>'
+                % (curlab, push_msg_count(cur, s.get("count", 0)),
+                   push_msg_count(21, (stats.get(21) or {}).get("count", 0))))
     else:
         warn = ""
     return f"""
 <div class="card">
   <h2>分流精度 <span class="tag">{"100%" if cur == 0 else "/%d 及更粗" % cur}</span></h2>
   <div class="hint" style="margin:-6px 0 12px">
-    路由由服务端 push 给客户端，<b>不写进客户端配置文件</b>，所以不受 256KB 的 profile 限制；
-    但推送总量有 768KB 上限，超了客户端握手就失败。下面每条都标了实际条数与体积。
+    路由由服务端 push 给客户端，<b>不写进客户端配置文件</b>，所以不受 256KB 的 profile 限制。
+    但下发的路由会被拆成多条控制消息（每 21 条路由一条），跨境弱网下这些消息要逐条等 ACK，
+    条数比体积更要命：/21 实测 129 条、稳定；/22 是 219 条、会握手超时。
+    下面每条都标了实际条数与体积。
   </div>
   <form method=post action="/split/precision" class="row">
     <select name="prefix" style="flex:1">{opts}</select>
