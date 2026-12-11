@@ -468,6 +468,18 @@ print_summary() {
   echo "  3. 谁走 VPN 由 .ovpn 里的路由决定（国内 IP 段直连，其余走 VPN）"
   echo "  4. 想改成「只放行白名单」可在面板里切换，注意国内网站也会一起打不开"
   echo
+  if [[ "$PANEL_BIND" == "0.0.0.0" ]]; then
+    # 装了但浏览器打不开，九成是这一条：脚本只能改本机防火墙，管不到云控制台的安全组
+    echo "  ── 浏览器打不开？按这个顺序查 ──"
+    echo "  1. 云厂商安全组要放行 ${PANEL_PORT}/tcp"
+    echo "     Vultr Firewall / 腾讯云·阿里云安全组 / AWS Security Group"
+    echo "     —— 本脚本只改本机 ufw / firewalld，控制台里的规则改不到"
+    echo "  2. 本机有没有在听 : ss -lntp | grep :${PANEL_PORT}"
+    echo "  3. 服务起没起来   : systemctl status openvpn-panel --no-pager"
+    echo "  4. 本机自测       : curl -I http://127.0.0.1:${PANEL_PORT}/"
+    echo "     本机能通、外面不通，就是第 1 条"
+    echo
+  fi
   if [[ "$PANEL_BIND" == "0.0.0.0" ]] && ! $USE_TLS; then
     echo "  ⚠ 面板走的是明文 HTTP，密码和 .ovpn（含客户端证书）在公网上裸传。"
     echo "    建议重装时加 --tls，或把 --bind 改成 127.0.0.1 再用 SSH 隧道访问。"
