@@ -81,6 +81,7 @@ def load_config():
     cfg.setdefault("audit_log", "/var/log/openvpn-panel-audit.log")
     cfg.setdefault("pki_dir", "/etc/openvpn/easy-rsa/pki")
     cfg.setdefault("install_conf", "/etc/openvpn/ce-install.conf")
+    cfg.setdefault("limits_file", "/etc/openvpn/ce-limits.conf")
     cfg.setdefault("auth_script", "/usr/local/sbin/openvpn-ce-auth.py")
     cfg.setdefault("users_file", "/etc/openvpn/ce-users.conf")
     cfg.setdefault("nopass_file", "/etc/openvpn/ce-nopass.conf")
@@ -1828,6 +1829,202 @@ def card_precision(cfg):
 """
 
 
+def read_limits_conf(cfg):
+    """返回 (默认上限, {账号: 上限})；文件不存在按 5 / 空处理"""
+    default = 5
+    over = {}
+    try:
+        with open(cfg["limits_file"], "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                s = raw.strip()
+                if not s or s.startswith("#"):
+                    continue
+                p = s.split()
+                if len(p) < 2:
+                    continue
+                try:
+                    v = int(p[1])
+                except ValueError:
+                    continue
+                v = max(0, v)
+                if p[0].lower() == "default":
+                    default = v
+                else:
+                    over[p[0]] = v
+    except OSError:
+        pass
+    return default, over
+
+
+def save_limits_conf(cfg, default, over):
+    """原子写回 ce-limits.conf；0640 root:nogroup，限制脚本以 nobody 读它"""
+    path = cfg["limits_file"]
+    lines = [
+        "# 每个账号允许同时在线的设备数（0 = 不限制）",
+        "# 由面板 / openvpn-ce.sh 维护；default 是未单独设置的账号的默认值",
+        "default %d" % default,
+    ]
+    for name in sorted(over, key=lambda x: x.lower()):
+        lines.append("%s %d" % (name, over[name]))
+    tmp = path + ".tmp"
+    try:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+        os.chmod(tmp, 0o640)
+        try:
+            import grp
+            os.chown(tmp, 0, grp.getgrnam("nogroup").gr_gid)
+        except (KeyError, OSError, ImportError):
+            pass
+        os.replace(tmp, path)
+    except OSError as e:
+        return False, str(e)
+    return True, ""
+
+
+def set_default_limit(cfg, value):
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return False, "默认上限必须是整数"
+    if v < 0 or v > 999:
+        return False, "上限范围 0-999（0 = 不限制）"
+    default, over = read_limits_conf(cfg)
+    return save_limits_conf(cfg, v, over)
+
+
+def set_account_limit(cfg, name, value):
+    name = (name or "").strip()
+    if not name or not re.match(r"^[A-Za-z0-9_.@-]{1,64}$", name):
+        return False, "账号名不合法（字母数字 _ . @ -，最多 64 字符）"
+    try:
+        v = int(value)
+    except (TypeError, ValueError):
+        return False, "上限必须是整数"
+    if v < 0 or v > 999:
+        return False, "上限范围 0-999（0 = 不限制）"
+    default, over = read_limits_conf(cfg)
+    for k in list(over):
+        if k.lower() == name.lower():
+            del over[k]
+    over[name] = v
+    return save_limits_conf(cfg, default, over)
+
+
+def del_account_limit(cfg, name):
+    default, over = read_limits_conf(cfg)
+    hit = False
+    for k in list(over):
+        if k.lower() == (name or "").strip().lower():
+            del over[k]
+            hit = True
+    if not hit:
+        return False, "该账号没有单独设置上限"
+    return save_limits_conf(cfg, default, over)
+
+
+def limit_events(n=4):
+    """从 openvpn 日志尾部取 [limit] 的踢人记录（只读最后 32KB）"""
+    out = []
+    for path in ("/var/log/openvpn/openvpn.log", "/var/log/openvpn/openvpn-tcp.log"):
+        try:
+            size = os.path.getsize(path)
+            with open(path, "rb") as f:
+                f.seek(max(0, size - 32768))
+                data = f.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        for line in reversed(data.splitlines()):
+            if "[limit]" in line and ("action=kick" in line or "已踢掉" in line):
+                out.append(line.strip())
+                if len(out) >= n:
+                    return out
+    return out
+
+
+def card_limits(cfg, online):
+    default, over = read_limits_conf(cfg)
+    counts = {}
+    shown = {}
+    for row in (online or []):
+        k = (row.get("username") or row.get("name") or "").strip()
+        if not k:
+            continue
+        counts[k.lower()] = counts.get(k.lower(), 0) + 1
+        shown.setdefault(k.lower(), k)
+    for k in over:
+        shown.setdefault(k.lower(), k)
+
+    def label(v):
+        return "不限" if v == 0 else str(v)
+
+    rows = ""
+    for low in sorted(shown, key=lambda x: shown[x].lower()):
+        name = shown[low]
+        lim = over.get(name)
+        if lim is None:
+            for k, v in over.items():
+                if k.lower() == low:
+                    lim = v
+                    break
+        eff = default if lim is None else lim
+        n = counts.get(low, 0)
+        over_tag = ('<span class="tag">单独</span>' if lim is not None else "")
+        bad = ' style="color:#b42318;font-weight:600"' if (eff and n > eff) else ""
+        clear = ""
+        if lim is not None:
+            clear = ('<form method=post action="/limits/del" style="display:inline">'
+                     '<input type=hidden name=name value="%s">'
+                     '<button>用默认</button></form>' % html.escape(name, quote=True))
+        rows += (
+            '<tr><td><b>%s</b> %s</td><td%s>%d</td><td>%s</td>'
+            '<td><form method=post action="/limits/set" class="row" style="gap:6px">'
+            '<input type=hidden name=name value="%s">'
+            '<input name=value type=number min=0 max=999 value="%s" style="width:76px">'
+            '<button>保存</button></form></td><td>%s</td></tr>'
+            % (html.escape(name), over_tag, bad, n, label(eff),
+               html.escape(name, quote=True), "" if lim is None else lim, clear))
+    if not rows:
+        rows = '<tr><td colspan=5 class="hint">还没有账号在线。</td></tr>'
+
+    events = limit_events()
+    ev_html = ""
+    if events:
+        ev_html = ('<div class="hint" style="margin-top:10px">最近记录：</div>'
+                   '<div class="mono" style="font-size:11px;color:var(--muted);'
+                   'background:#fbfcfd;border:1px solid var(--line);border-radius:6px;'
+                   'padding:8px;margin-top:4px">%s</div>'
+                   % "<br>".join(html.escape(e) for e in events))
+
+    return f"""
+<div class="card">
+  <h2>并发上限 <span class="tag">每账号默认 {label(default)} 端</span></h2>
+  <div class="hint" style="margin:-6px 0 12px">
+    同一个账号（用户名，免密时按证书名）同时在线的设备数。超了会
+    <b>踢掉最早的那条连接</b>让新设备进来，不会把新连接拒之门外。
+    0 = 不限制。改完立即生效，不用重启服务。
+  </div>
+  <form method=post action="/limits/default" class="row">
+    <span style="font-size:13px">默认上限</span>
+    <input name=value type=number min=0 max=999 value="{default}" style="width:90px">
+    <button class="primary">保存默认值</button>
+    <span class="hint" style="margin:0">对所有没单独设置的账号生效</span>
+  </form>
+  <table style="margin-top:12px">
+    <thead><tr><th>账号</th><th>在线</th><th>生效上限</th>
+    <th style="width:210px">单独设置</th><th style="width:90px"></th></tr></thead>
+    <tbody>{rows}</tbody>
+  </table>
+  {ev_html}
+  <div class="hint">命令行等价操作：<span class="mono">openvpn-ce.sh limit &lt;账号&gt; 5</span>、
+  <span class="mono">openvpn-ce.sh limits</span>。</div>
+</div>
+"""
+
+
 def rules_page(cfg, msg="", err=""):
     mode = read_split_mode(cfg)
     maxp = read_route_max_prefix(cfg)
@@ -2064,6 +2261,7 @@ def dashboard(cfg, msg="", err="", warn="", probe=""):
             + card_services(cfg)
             + card_mode(cfg)
             + card_precision(cfg)
+            + card_limits(cfg, online)
             + card_routes(cfg, probe)
             + card_whitelist(cfg, domains)
             + card_security(cfg, plaintext)
@@ -2780,6 +2978,37 @@ class Handler(BaseHTTPRequestHandler):
                          "OpenVPN Connect 会握手失败，桌面 C 客户端不受影响" % stat["kb"])
             self.go("msg", "分流精度已改为 %s，规则已重新下发，"
                            "客户端不用重新下载配置%s" % (label, extra))
+            return
+
+        if path == "/limits/default":
+            val = form.get("value", "").strip()
+            ok, out = set_default_limit(cfg, val)
+            audit(cfg, ip, "limit-default", "%s -> %s" % (val, "ok" if ok else out))
+            if not ok:
+                self.go("err", "保存默认上限失败: " + out)
+                return
+            self.go("msg", "默认并发上限已改为 %s（0 = 不限制），新连接立即生效" % val)
+            return
+
+        if path == "/limits/set":
+            name = form.get("name", "").strip()
+            val = form.get("value", "").strip()
+            ok, out = set_account_limit(cfg, name, val)
+            audit(cfg, ip, "limit-set", "%s=%s -> %s" % (name, val, "ok" if ok else out))
+            if not ok:
+                self.go("err", "保存失败: " + out)
+                return
+            self.go("msg", "账号 %s 的并发上限已设为 %s（0 = 不限制）" % (name, val))
+            return
+
+        if path == "/limits/del":
+            name = form.get("name", "").strip()
+            ok, out = del_account_limit(cfg, name)
+            audit(cfg, ip, "limit-del", "%s -> %s" % (name, "ok" if ok else out))
+            if not ok:
+                self.go("err", "操作失败: " + out)
+                return
+            self.go("msg", "账号 %s 已恢复使用默认上限" % name)
             return
 
         if path == "/auth/mode":

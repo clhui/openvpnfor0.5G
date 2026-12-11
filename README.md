@@ -320,6 +320,10 @@ sudo bash openvpn-ce.sh install --split china-direct --clients phone,laptop
 | `nopass <名称>` | 单个客户端免密：完全不要密码，服务端按证书放行 |
 | `nopass-del <名称>` | 取消免密，恢复要求密码 |
 | `nopass-list` | 列出免密客户端 |
+| `limit <账号> <N>` | 该账号最多同时在线 N 台设备（0 = 不限制），超出踢掉最早的 |
+| `limit-del <账号>` | 该账号恢复使用默认上限 |
+| `limit-default <N>` | 默认每账号上限，默认 5，改完立即生效 |
+| `limits` | 查看每账号上限与当前在线数 |
 | `auth on\|off` | 开启/关闭用户名密码认证（全局） |
 | `apply-routes` | 重新生成服务端分流路由并重启（客户端不用重下配置） |
 | `revoke <名称>` | 吊销客户端 |
@@ -532,6 +536,39 @@ openvpn-ce.sh apply-routes
 
 桌面端要看用的是哪个客户端：**OpenVPN GUI / Tunnelblick / NetworkManager 是 C 实现，没有这道
 限制**，330KB 全量版可以直接用；**OpenVPN Connect 桌面版基于同一套 ovpn3，同样装不进 330KB**。
+
+### 每账号并发上限（默认 5）
+
+同一份配置可以装到多台设备，但「能装多少台」和「能同时在线多少台」是两件事。默认每个账号
+最多 **5 台**同时在线，第 6 台连上时会**踢掉最早的那条**，而不是把新连接拒之门外。
+
+为什么是踢旧而不是拒绝：手机在弱网下会反复重连，每次重连都可能留下一条还没超时的会话
+（`keepalive 10 120`，最长 2 分钟才回收）。如果按「满 5 条就拒绝」处理，用户会把自己锁在门外
+长达两分钟，表现就是「怎么都连不上」。踢旧的则永远给最新一次连接让路。
+
+```bash
+openvpn-ce.sh limits                 # 看谁在线、各自的上限
+openvpn-ce.sh limit pc 2             # pc 这个账号最多 2 台
+openvpn-ce.sh limit-del pc           # 恢复默认
+openvpn-ce.sh limit-default 5        # 改默认值（0 = 不限制）
+```
+
+配置落在 `/etc/openvpn/ce-limits.conf`（`0640 root:nogroup`）：
+
+```
+default 5
+pc 2
+```
+
+计数按**登录用户名**；免密客户端没有用户名，按证书 CN 算。UDP 1194 与 TCP 443 两个实例的
+会话合并统计，踢人走管理接口（`127.0.0.1:7505 / 7506`，只监听本机、带密码，密码在
+`/etc/openvpn/ce-mgmt.pass`）。改完立即生效，不用重启，客户端也不用重新下载配置。
+
+老服务器升级到这一版后，跑一次 `openvpn-ce.sh apply-routes` 把 `client-connect`、`management`
+写进两个实例的配置并重启（会断一次现有连接）。脚本已经存在时会自动补齐，不会重复写。
+
+面板首页的「并发上限」卡片可以直接改默认值、给单个账号设上限，底部还会列出最近的踢人记录
+（`journalctl` 里搜 `[limit]` 也能看到）。
 
 ## 管理面板
 

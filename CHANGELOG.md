@@ -9,6 +9,19 @@
 
 ## 2026-12-12
 
+### 新增：每账号并发上限（默认 5，超出踢最早的）
+
+- `新增` `openvpn-ce.sh limit <账号> <N>` / `limit-del` / `limit-default` / `limits` 四个子命令，
+  默认每账号 5 台设备同时在线（0 = 不限制），配置在 `/etc/openvpn/ce-limits.conf`。
+- `新增` `openvpn-ce-limit.py`（client-connect 脚本）：按用户名（免密时按证书 CN）统计在线会话，
+  超出上限时通过管理接口 `client-kill` 踢掉最早的一条，而不是拒绝新连接——弱网重连会堆积会话，
+  拒绝会把用户锁在门外最长 2 分钟。
+- `新增` 服务端配置写入 `management 127.0.0.1 7505/7506`（仅本机、带密码，密码在
+  `/etc/openvpn/ce-mgmt.pass`）与 `client-connect`；`apply-routes` 会顺带补齐手工维护的
+  `server-tcp.conf`（含 `duplicate-cn`），两个实例的会话合并计数。
+- `新增` 面板「并发上限」卡片：改默认值、给单个账号设上限/恢复默认、显示在线数与最近踢人记录。
+- `提示` 升级后跑一次 `openvpn-ce.sh apply-routes` 生效，会断一次现有连接；客户端配置不用改。
+
 ### 修复：选 100% 精度后面板空白（ERR_EMPTY_RESPONSE）
 
 - `修复` `card_precision` 的超限提示串里有字面量 `100%`，它本身又在做 `%` 格式化，

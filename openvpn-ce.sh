@@ -120,6 +120,13 @@ SECRETS_FILE="/etc/openvpn/ce-secrets.conf"
 SHARED_FILE="/etc/openvpn/ce-shared.conf"
 # 共享配置用的固定证书名，所有设备共用同一张证书
 SHARED_CN="shared"
+# 每账号并发上限：限制脚本 + 配置。脚本以 nobody 运行，所以这两个文件
+# 是 0640 root:nogroup，而不是 0600 root
+LIMIT_SCRIPT="/usr/local/sbin/openvpn-ce-limit.py"
+LIMITS_FILE="/etc/openvpn/ce-limits.conf"
+MGMT_PASS="/etc/openvpn/ce-mgmt.pass"
+# 默认每账号允许同时在线的设备数，0 = 不限制
+DEFAULT_MAX_CLIENTS=${DEFAULT_MAX_CLIENTS:-5}
 
 # ---------------------------------------------------------------------------
 log()  { printf '%s\n' "$*"; }
@@ -143,6 +150,10 @@ usage() {
   openvpn-ce.sh nopass <名称>       设为免密：服务端按证书放行，完全不要密码
   openvpn-ce.sh nopass-del <名称>   取消免密，恢复要求密码
   openvpn-ce.sh nopass-list         列出免密客户端
+  openvpn-ce.sh limits              查看每账号并发上限与当前在线数
+  openvpn-ce.sh limit <账号> <N>     设置某账号的并发上限（0 = 不限制）
+  openvpn-ce.sh limit-del <账号>     该账号恢复使用默认上限
+  openvpn-ce.sh limit-default <N>    默认并发上限（默认 5；超出踢最早的会话）
   openvpn-ce.sh auth on|off         开启/关闭用户名密码认证
   openvpn-ce.sh apply-routes        重新生成服务端分流路由并重启（不用重下配置）
   openvpn-ce.sh revoke <名称>       吊销客户端
@@ -198,6 +209,7 @@ AUTH_MODE=${AUTH_MODE}
 CLIENT_DAYS=${CLIENT_DAYS}
 VPN_DNS1=${VPN_DNS1}
 VPN_DNS2=${VPN_DNS2}
+DEFAULT_MAX_CLIENTS=${DEFAULT_MAX_CLIENTS}
 EOF
   chmod 600 "$STATE_FILE"
 
@@ -693,6 +705,361 @@ PYEOF
   log "✅ 认证脚本就绪: ${AUTH_SCRIPT}"
 }
 
+write_limit_script() {
+  cat > "$LIMIT_SCRIPT" <<'PYEOF'
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""按账号限制并发连接数：超出上限时踢掉最早的会话。
+
+由 OpenVPN 以 client-connect 脚本方式调用，运行身份是 nobody（服务端配了
+`user nobody` / `group nogroup`），所以这里只读 0644/0640 的文件，不碰
+root-only 的东西（例如 openvpn-status.log 是 0600）。
+
+配置 /etc/openvpn/ce-limits.conf（0644 root:nogroup）：
+    # 默认每账号上限，0 = 不限制
+    default 5
+    pc 2
+
+计数与踢人都走管理接口（server.conf 里的 management + setenv
+CE_LIMIT_MGMT_PORTS "7505 7506"），这样 UDP / TCP 两个实例的会话能一起算，
+也不必等 status 文件刷新。
+
+退出码始终为 0：限制是「踢旧的」，不是「拒绝新的」。真踢不动（管理口不可达）
+就放行并记一条日志——宁可短暂超额，也不能把用户锁在门外。
+"""
+
+import os
+import re
+import socket
+import sys
+import time
+
+LIMITS_FILE = "/etc/openvpn/ce-limits.conf"
+PASS_FILE = "/etc/openvpn/ce-mgmt.pass"
+DEFAULT_LIMIT = 5
+
+END_RE = re.compile(rb"(?m)^END\r?$")
+
+
+def log(msg):
+    """stderr 会被 OpenVPN 原样写进 /var/log/openvpn/openvpn.log"""
+    sys.stderr.write("[limit] %s\n" % msg)
+    sys.stderr.flush()
+
+
+def read_limits():
+    default = DEFAULT_LIMIT
+    overrides = {}
+    try:
+        with open(LIMITS_FILE, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                try:
+                    limit = int(parts[1])
+                except ValueError:
+                    continue
+                if limit < 0:
+                    limit = 0
+                if parts[0].lower() == "default":
+                    default = limit
+                else:
+                    overrides[parts[0].lower()] = limit
+    except OSError:
+        pass
+    return default, overrides
+
+
+def read_password():
+    try:
+        with open(PASS_FILE, "r", encoding="utf-8", errors="replace") as f:
+            return f.readline().strip()
+    except OSError:
+        return ""
+
+
+class Mgmt(object):
+    """一条 management 连接，够用就好"""
+
+    def __init__(self, port, password, timeout=2.0):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        self.sock.settimeout(timeout)
+        self.buf = b""
+        self._wait(lambda b: b"ENTER PASSWORD:" in b or b">INFO:" in b, 0.8)
+        if b"ENTER PASSWORD:" in self.buf:
+            self.sock.sendall((password + "\n").encode())
+            self._wait(lambda b: b"SUCCESS" in b or b"ERROR" in b, timeout)
+
+    def _wait(self, pred, timeout=3.0):
+        deadline = time.time() + timeout
+        while not pred(self.buf) and time.time() < deadline:
+            try:
+                chunk = self.sock.recv(8192)
+            except (socket.timeout, OSError):
+                break
+            if not chunk:
+                break
+            self.buf += chunk
+        return self.buf
+
+    def status(self):
+        """返回 [(since, cid, cn, username, real)]；失败返回 None"""
+        self.sock.sendall(b"status 3\n")
+        self.buf = b""
+        if not self._wait(lambda b: END_RE.search(b), 3.0) or not END_RE.search(self.buf):
+            return None
+        idx = {}
+        rows = []
+        for line in self.buf.decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            # management 的 status 输出是 TAB 分隔（status 文件才是逗号）
+            sep = "\t" if "\t" in line else ","
+            fields = line.split(sep)
+            if len(fields) >= 2 and fields[0] == "HEADER" and fields[1] == "CLIENT_LIST":
+                # 行的第 0 列是 "CLIENT_LIST"，所以表头下标要整体 +1
+                idx = {n: i + 1 for i, n in enumerate(fields[2:])}
+                continue
+            if not fields or fields[0] != "CLIENT_LIST":
+                continue
+            try:
+                since = int(fields[idx["Connected Since (time_t)"]] or 0)
+                rows.append((since, fields[idx["Client ID"]], fields[idx["Common Name"]],
+                             fields[idx["Username"]] if "Username" in idx else "",
+                             fields[idx["Real Address"]]))
+            except (ValueError, KeyError, IndexError):
+                continue
+        return rows
+
+    def kill(self, cid, cn):
+        self.sock.sendall(("client-kill %s\n" % cid).encode())
+        self.buf = b""
+        out = self._wait(lambda b: b"SUCCESS" in b or b"ERROR" in b, 2.0)
+        if b"SUCCESS" in out:
+            return True
+        # 老版本没有 client-kill，退回按 CN 踢（会连带同 CN 的其他会话，
+        # 只有 client-kill 不被支持时才会走到这里）
+        self.sock.sendall(("kill %s\n" % cn).encode())
+        self.buf = b""
+        out = self._wait(lambda b: b"SUCCESS" in b or b"ERROR" in b, 2.0)
+        return b"SUCCESS" in out
+
+    def close(self):
+        try:
+            self.sock.sendall(b"quit\n")
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def query_port(port, password):
+    try:
+        m = Mgmt(port, password)
+    except (OSError, socket.timeout):
+        return None
+    try:
+        return m.status()
+    finally:
+        m.close()
+
+
+def kill_one(port, password, cid, cn):
+    try:
+        m = Mgmt(port, password)
+    except (OSError, socket.timeout):
+        return False
+    try:
+        return m.kill(cid, cn)
+    finally:
+        m.close()
+
+
+def main():
+    # 只处理 client-connect
+    if os.environ.get("script_type", "client-connect") != "client-connect":
+        return 0
+
+    user = os.environ.get("username", "").strip()
+    cn = os.environ.get("common_name", "").strip()
+    key = user or cn
+    if not key:
+        return 0
+
+    default, overrides = read_limits()
+    limit = overrides.get(key.lower(), default)
+    log("connect key=%s user=%s cn=%s ip=%s limit=%d"
+        % (key, user or "-", cn or "-", os.environ.get("trusted_ip", "-"), limit))
+    if limit <= 0:
+        return 0
+
+    raw_ports = os.environ.get("CE_LIMIT_MGMT_PORTS", "7505 7506")
+    ports = [int(x) for x in raw_ports.split() if x.isdigit()]
+    if not ports:
+        return 0
+
+    password = read_password()
+    sessions = []
+    reachable = 0
+    for port in ports:
+        rows = query_port(port, password)
+        if rows is None:
+            continue
+        reachable += 1
+        for since, cid, rcn, ruser, real in rows:
+            if (ruser or rcn or "").lower() == key.lower():
+                sessions.append((since, port, cid, rcn, real))
+
+    if not reachable:
+        log("key=%s limit=%d active=? 管理口不可达，本次放行" % (key, limit))
+        return 0
+
+    active = len(sessions)
+    if active < limit:
+        return 0
+
+    need = active - limit + 1
+    sessions.sort()
+    killed = 0
+    for since, port, cid, rcn, real in sessions[:need]:
+        if kill_one(port, password, cid, rcn):
+            killed += 1
+            log("key=%s limit=%d active=%d action=kick cid=%s ip=%s since=%d"
+                % (key, limit, active, cid, real, since))
+    if killed:
+        log("key=%s limit=%d active=%d 已踢掉最早 %d 条，放行新连接"
+            % (key, limit, active, killed))
+    else:
+        log("key=%s limit=%d active=%d 踢人失败（管理口无响应），本次放行"
+            % (key, limit, active))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+PYEOF
+  chmod 755 "$LIMIT_SCRIPT"
+}
+
+ensure_limits_file() {
+  mkdir -p "$(dirname "$LIMITS_FILE")"
+  if [[ ! -f "$LIMITS_FILE" ]]; then
+    cat > "$LIMITS_FILE" <<EOF
+# 每个账号允许同时在线的设备数（0 = 不限制）
+# 格式：<账号> <上限>；default 是没单独设置的账号使用的默认值
+default ${DEFAULT_MAX_CLIENTS}
+EOF
+  fi
+  chgrp "$(vpn_group_name)" "$LIMITS_FILE" 2>/dev/null || true
+  chmod 640 "$LIMITS_FILE"
+}
+
+ensure_mgmt_pass() {
+  if [[ ! -s "$MGMT_PASS" ]]; then
+    ( umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$MGMT_PASS" )
+    printf '\n' >> "$MGMT_PASS"
+  fi
+  chgrp "$(vpn_group_name)" "$MGMT_PASS" 2>/dev/null || true
+  chmod 640 "$MGMT_PASS"
+}
+
+limits_default() {
+  awk '$1=="default"{v=$2} END{print v}' "$LIMITS_FILE" 2>/dev/null || true
+}
+
+# 给「不是本脚本生成」的配置（例如手工加的 server-tcp.conf）补上限制指令。
+# 已经有的不重复写，返回后调用方自己决定是否重启。
+ensure_limit_directives() {
+  local conf="$1" port="$2"
+  [[ -f "$conf" ]] || return 0
+  grep -q '^script-security ' "$conf" || printf 'script-security 2\n' >> "$conf"
+  # 同一账号多端在线是并发上限的前提，否则第二台会把第一台顶掉
+  grep -q '^duplicate-cn' "$conf" || printf 'duplicate-cn\n' >> "$conf"
+  grep -q '^client-connect ' "$conf" || printf 'client-connect %s\n' "$LIMIT_SCRIPT" >> "$conf"
+  grep -q '^management ' "$conf" \
+    || printf 'management 127.0.0.1 %s %s\n' "$port" "$MGMT_PASS" >> "$conf"
+  grep -q '^setenv CE_LIMIT_MGMT_PORTS' "$conf" \
+    || printf 'setenv CE_LIMIT_MGMT_PORTS "7505 7506"\n' >> "$conf"
+}
+
+# 重写 limits 文件：保留注释与其他账号，只替换目标账号那一行
+limits_write() {
+  local name="$1" value="$2" tmp="${LIMITS_FILE}.tmp"
+  ensure_limits_file
+  awk -v k="$name" -v v="$value" '
+    BEGIN{done=0}
+    /^[[:space:]]*#/ {print; next}
+    NF<2 {print; next}
+    tolower($1)==tolower(k) {if(!done){print $1, v; done=1}; next}
+    {print}
+    END{if(!done) print k, v}
+  ' "$LIMITS_FILE" > "$tmp" && mv "$tmp" "$LIMITS_FILE"
+  chgrp "$(vpn_group_name)" "$LIMITS_FILE" 2>/dev/null || true
+  chmod 640 "$LIMITS_FILE"
+}
+
+limits_remove() {
+  local name="$1" tmp="${LIMITS_FILE}.tmp"
+  ensure_limits_file
+  awk -v k="$name" '
+    /^[[:space:]]*#/ {print; next}
+    NF<2 {print; next}
+    tolower($1)==tolower(k) {next}
+    {print}
+  ' "$LIMITS_FILE" > "$tmp" && mv "$tmp" "$LIMITS_FILE"
+  chgrp "$(vpn_group_name)" "$LIMITS_FILE" 2>/dev/null || true
+  chmod 640 "$LIMITS_FILE"
+}
+
+# 从两个 status 文件里按「用户名优先、否则 CN」统计在线数
+limits_online() {
+  local f
+  for f in "${LOG_DIR}/openvpn-status.log" "${LOG_DIR}/openvpn-status-tcp.log"; do
+    [[ -f "$f" ]] || continue
+    awk -F, '/^CLIENT_LIST/ {k=($10!=""?$10:$2); if(k!="") c[tolower(k)]++} END{for(k in c) print k, c[k]}' "$f"
+  done | awk '{c[$1]+=$2} END{for(k in c) print k, c[k]}'
+}
+
+cmd_limits() {
+  ensure_limits_file
+  local def tmp
+  def="$(limits_default)"
+  tmp="$(mktemp)"
+  limits_online | awk '{print tolower($1), $2}' > "$tmp"
+  log "每账号并发上限（默认 ${def:-未设置}，0 = 不限制）:"
+  awk -v def="${def:-5}" -v onfile="$tmp" '
+    BEGIN{while((getline line < onfile)>0){split(line,p," "); on[p[1]]=p[2]}}
+    /^[[:space:]]*#/ {next}
+    NF<2 {next}
+    $1=="default" {next}
+    {name=$1; lim=$2; printf "  %-16s 上限 %-4s 在线 %s\n", name, lim, (tolower(name) in on ? on[tolower(name)] : 0); seen[tolower(name)]=1}
+    END{for (k in on) if (!(k in seen)) printf "  %-16s 上限 %-4s 在线 %s  (默认)\n", k, def, on[k]}
+  ' "$LIMITS_FILE"
+  rm -f "$tmp"
+}
+
+cmd_limit_default() {
+  local n="${1:-}"
+  [[ "$n" =~ ^[0-9]+$ ]] || die "默认上限必须是非负整数（0 = 不限制），收到: ${n:-<空>}"
+  ensure_limits_file
+  limits_write "default" "$n"
+  DEFAULT_MAX_CLIENTS="$n"
+  # 落盘到 install.conf，重装/面板读取时保持一致
+  if [[ -f "$STATE_FILE" ]]; then
+    if grep -q '^DEFAULT_MAX_CLIENTS=' "$STATE_FILE" 2>/dev/null; then
+      sed -i "s/^DEFAULT_MAX_CLIENTS=.*/DEFAULT_MAX_CLIENTS=${n}/" "$STATE_FILE"
+    else
+      printf 'DEFAULT_MAX_CLIENTS=%s\n' "$n" >> "$STATE_FILE"
+    fi
+  fi
+  log "✅ 默认并发上限已设为 ${n}（0 = 不限制），新连接立即生效，不用重启"
+}
+
 vpn_group_name() {
   if getent group nogroup >/dev/null 2>&1; then
     printf 'nogroup'
@@ -704,6 +1071,11 @@ vpn_group_name() {
 write_server_conf() {
   mkdir -p "$SERVER_DIR" "$LOG_DIR"
   local conf="${SERVER_DIR}/server.conf"
+
+  # 并发上限依赖的三件套：执行脚本、名单文件、管理接口密码
+  write_limit_script
+  ensure_limits_file
+  ensure_mgmt_pass
 
   # RHEL 系没有 nogroup，用 nobody
   local vpn_group="nogroup"
@@ -736,8 +1108,7 @@ write_server_conf() {
   # 拒绝（实测不带 auth-user-pass 时脚本仍会被调用，username 为空）。
   local auth_conf=""
   if [[ "$AUTH_MODE" == "on" ]]; then
-    auth_conf="script-security 2
-auth-user-pass-verify ${AUTH_SCRIPT} via-file
+    auth_conf="auth-user-pass-verify ${AUTH_SCRIPT} via-file
 auth-user-pass-optional"
   fi
 
@@ -765,6 +1136,12 @@ key  ${EASYRSA_DIR}/pki/private/server.key
 dh   none
 crl-verify ${EASYRSA_DIR}/pki/crl.pem
 tls-crypt ${EASYRSA_DIR}/pki/ta.key
+script-security 2
+# 管理接口只监听 127.0.0.1：并发限制脚本靠它统计在线会话、踢掉最早的连接
+management 127.0.0.1 7505 ${MGMT_PASS}
+setenv CE_LIMIT_MGMT_PORTS "7505 7506"
+# 每账号并发上限（默认 5，见 /etc/openvpn/ce-limits.conf；0 = 不限制）
+client-connect ${LIMIT_SCRIPT}
 ${auth_conf}
 
 server ${VPN_NET} ${VPN_NETMASK}
@@ -1679,13 +2056,29 @@ cmd_install() {
 
 cmd_apply_routes() {
   write_server_conf
+  # 手工加的 TCP 实例配置不归 write_server_conf 管，这里补齐并发限制所需的指令。
+  # 不补的话 TCP 443 通道上的连接不受上限约束，也会和 UDP 的计数对不上。
+  local tcp_conf="${SERVER_DIR}/server-tcp.conf"
+  local tcp_changed=0
+  if [[ -f "$tcp_conf" ]]; then
+    local before
+    before=$(sha256sum "$tcp_conf" 2>/dev/null | awk '{print $1}')
+    ensure_limit_directives "$tcp_conf" 7506
+    [[ "$(sha256sum "$tcp_conf" 2>/dev/null | awk '{print $1}')" != "$before" ]] && tcp_changed=1
+  fi
   if systemctl restart openvpn-server@server >/dev/null 2>&1; then
     log "✅ 分流规则已下发到服务端并重启"
     log "   客户端配置不用重新下载（路由走服务端 push）"
-    return 0
+  else
+    warn "服务重启失败，请检查: journalctl -u openvpn-server@server -n 30"
+    return 1
   fi
-  warn "服务重启失败，请检查: journalctl -u openvpn-server@server -n 30"
-  return 1
+  if [[ "$tcp_changed" == 1 ]]; then
+    systemctl restart openvpn-server@server-tcp >/dev/null 2>&1 \
+      && log "✅ TCP 通道已补齐并发限制并重启" \
+      || warn "TCP 通道重启失败: journalctl -u openvpn-server@server-tcp -n 30"
+  fi
+  return 0
 }
 
 cmd_status() {
@@ -1876,6 +2269,15 @@ main() {
     nopass-del)  load_state; [[ $# -ge 1 ]] || die "用法: nopass-del <名称>"
                  clear_client_nopass "$1" ;;
     nopass-list) load_state; log "免密客户端:"; list_nopass ;;
+    limit)       load_state; [[ $# -ge 2 ]] || die "用法: limit <账号> <上限>"
+                 [[ "$2" =~ ^[0-9]+$ ]] || die "上限必须是非负整数（0 = 不限制）"
+                 limits_write "$1" "$2"
+                 log "✅ 账号 $1 的并发上限已设为 $2（0 = 不限制）" ;;
+    limit-del)   load_state; [[ $# -ge 1 ]] || die "用法: limit-del <账号>"
+                 limits_remove "$1"
+                 log "✅ 账号 $1 已恢复使用默认上限" ;;
+    limit-default) load_state; cmd_limit_default "${1:-}" ;;
+    limits)      load_state; cmd_limits ;;
     auth)        load_state; [[ $# -ge 1 ]] || die "用法: auth on|off"
                  set_auth_mode "$1" ;;
     apply-routes) load_state; cmd_apply_routes ;;
