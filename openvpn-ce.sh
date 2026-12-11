@@ -988,6 +988,10 @@ ensure_limit_directives() {
     || printf 'management 127.0.0.1 %s %s\n' "$port" "$MGMT_PASS" >> "$conf"
   grep -q '^setenv CE_LIMIT_MGMT_PORTS' "$conf" \
     || printf 'setenv CE_LIMIT_MGMT_PORTS "7505 7506"\n' >> "$conf"
+  # 业务分类按客户端下发路由，面板会往这个目录里写 <CN> 文件
+  mkdir -p /etc/openvpn/ccd
+  grep -q '^client-config-dir ' "$conf" \
+    || printf 'client-config-dir /etc/openvpn/ccd\n' >> "$conf"
 }
 
 # 重写 limits 文件：保留注释与其他账号，只替换目标账号那一行
@@ -1072,7 +1076,7 @@ vpn_group_name() {
 }
 
 write_server_conf() {
-  mkdir -p "$SERVER_DIR" "$LOG_DIR"
+  mkdir -p "$SERVER_DIR" "$LOG_DIR" /etc/openvpn/ccd
   local conf="${SERVER_DIR}/server.conf"
 
   # 并发上限依赖的三件套：执行脚本、名单文件、管理接口密码
@@ -1145,6 +1149,8 @@ management 127.0.0.1 7505 ${MGMT_PASS}
 setenv CE_LIMIT_MGMT_PORTS "7505 7506"
 # 每账号并发上限（默认 5，见 /etc/openvpn/ce-limits.conf；0 = 不限制）
 client-connect ${LIMIT_SCRIPT}
+# 业务分类：面板往这个目录写 <CN> 文件，按客户端追加 push 路由（不影响其他客户端）
+client-config-dir /etc/openvpn/ccd
 ${auth_conf}
 
 server ${VPN_NET} ${VPN_NETMASK}

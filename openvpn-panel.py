@@ -87,7 +87,10 @@ def load_config():
     cfg.setdefault("nopass_file", "/etc/openvpn/ce-nopass.conf")
     cfg.setdefault("server_conf", "/etc/openvpn/server/server.conf")
     cfg.setdefault("cn_cidr_file", "/etc/openvpn/ce-cn-cidrs.txt")
+    cfg.setdefault("cn_apnic_file", "/etc/openvpn/ce-cn-apnic.txt")
     cfg.setdefault("foreign_cidr_file", "/etc/openvpn/ce-foreign-cidrs.txt")
+    cfg.setdefault("cats_file", "/etc/openvpn/ce-cats.json")
+    cfg.setdefault("ccd_dir", "/etc/openvpn/ccd")
     cfg.setdefault("services", ["openvpn-server@server", "dnsmasq", "openvpn-panel"])
     cfg.setdefault("totp_secret", "")
     cfg.setdefault("totp_pending", "")
@@ -779,7 +782,8 @@ def server_push_lines(cfg):
     """把服务端实际下发的路由整理成 (网段, 走向) 列表"""
     out = []
     try:
-        with open(cfg["server_conf"], "r", encoding="utf-8", errors="replace") as f:
+        with open(cfg.get("server_conf", "/etc/openvpn/server/server.conf"),
+                  "r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 if not line.startswith('push "route '):
                     continue
@@ -803,7 +807,8 @@ def server_push_stats(cfg):
     """统计服务端实际下发的路由：net_gateway（直连）/ vpn_gateway（走 VPN）"""
     stats = {"direct": 0, "vpn": 0, "total": 0, "exists": False}
     try:
-        with open(cfg["server_conf"], "r", encoding="utf-8", errors="replace") as f:
+        with open(cfg.get("server_conf", "/etc/openvpn/server/server.conf"),
+                  "r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 if not line.startswith('push "route '):
                     continue
@@ -1861,6 +1866,371 @@ def card_precision(cfg):
   <div class="hint">保存后自动重算并重启服务端，客户端不用重新下载配置。</div>
   <div class="hint">要「路由写死在本地、完全不依赖 push」，用客户端配置卡片里的
   「生成 100% 全量版」——那是另一个文件，只给桌面 C 客户端用。</div>
+  <div class="hint">需求不止「整体粗细」时，用下面的<b>业务分类</b>单独给某类业务更具体的路由。</div>
+</div>
+"""
+
+
+# ---------------------------------------------------------------------------
+# 业务分类：叠加在「网段分类（精度）」之上的第二层
+#
+# 网段分类决定「国内大段整体直连到什么粗细」，业务分类决定「某类业务单独怎么办」：
+#   follow  跟随基础（默认，不额外下发）
+#   direct  强制直连——该业务的网段若比基础更具体，补一条 net_gateway
+#   vpn     强制走 VPN——下发比基础更具体的 vpn_gateway，用最长前缀盖掉直连大段
+# 网段由域名解析 + 国内分配表反查得到，每个分类只有几条到十几条，控制消息成本很低。
+# ---------------------------------------------------------------------------
+CAT_SPECS = [
+    ("video", "视频",
+     "bilibili.com iqiyi.com v.qq.com youku.com mgtv.com douyin.com kuaishou.com ixigua.com"),
+    ("music", "音乐", "music.163.com y.qq.com kugou.com kuwo.cn music.migu.cn"),
+    ("game", "游戏", "game.qq.com game.163.com mihoyo.com wanmei.com sdo.com 4399.com"),
+    ("pay", "支付银行",
+     "www.alipay.com www.tenpay.com www.unionpay.com www.icbc.com.cn www.ccb.com "
+     "www.abchina.com www.bankofchina.com www.cmbchina.com www.spdb.com.cn"),
+    ("shop", "电商购物", "taobao.com tmall.com jd.com pinduoduo.com suning.com vip.com"),
+    ("social", "社交资讯",
+     "weibo.com zhihu.com xiaohongshu.com douban.com baidu.com tieba.baidu.com "
+     "sohu.com sina.com.cn 163.com"),
+    ("cloud", "云与IDC",
+     "aliyun.com tencent.com huaweicloud.com volcengine.com qiniu.com upyun.com qcloud.com"),
+    ("gov", "政务公共", "12306.cn www.chinatax.gov.cn www.mps.gov.cn www.122.gov.cn"),
+    ("app", "应用商店", "mi.com www.mi.com sj.qq.com"),
+]
+CAT_IDS = [c[0] for c in CAT_SPECS]
+CAT_NAME = {c[0]: c[1] for c in CAT_SPECS}
+CAT_DOMAINS = {c[0]: c[2].split() for c in CAT_SPECS}
+CAT_MODES = [("follow", "跟随基础"), ("direct", "强制直连"), ("vpn", "强制走 VPN")]
+# 单条分类路由最多放到 /16：再宽就是整个运营商/云厂商的地址池，
+# 「强制走 VPN」时会把无关流量一起拖进隧道。
+CAT_MAX_PREFIX = 16
+_DNS_DEAD = {}          # 问不通的解析器先拉黑 10 分钟，别让每个域名都去等超时
+
+
+def dns_a(name, servers=("223.5.5.5", "119.29.29.29", "8.8.8.8"), timeout=2.0, tries=2):
+    """自己发 A 查询。服务器的 resolv.conf 是 8.8.8.8，解析国内域名经常给出海外节点；
+    先问阿里/腾讯 DNS（国内用户实际会拿到的地址），都问不到再回落到系统解析。"""
+    name = name.strip().rstrip(".")
+    if not name:
+        return []
+    try:
+        q = b"".join(bytes([len(p)]) + p.encode("idna")
+                     for p in name.split(".") if p) + b"\x00"
+    except UnicodeError:
+        return []
+    for server in servers:
+        if _DNS_DEAD.get(server, 0) > time.time():
+            continue
+        qid = secrets.randbelow(65535) + 1
+        pkt = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0) + q + struct.pack(">HH", 1, 1)
+        for _ in range(tries):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.settimeout(timeout)
+            try:
+                s.sendto(pkt, (server, 53))
+                data = s.recvfrom(4096)[0]
+            except OSError:
+                _DNS_DEAD[server] = time.time() + 600
+                continue
+            finally:
+                s.close()
+            if len(data) < 12 or struct.unpack(">H", data[:2])[0] != qid:
+                continue
+            ancount = struct.unpack(">H", data[6:8])[0]
+            off = 12
+            try:
+                while off < len(data):
+                    n = data[off]
+                    if n == 0:
+                        off += 1
+                        break
+                    if n & 0xC0:
+                        off += 2
+                        break
+                    off += n + 1
+                off += 4                      # qtype + qclass
+                ips = []
+                for _ in range(ancount):
+                    if data[off] & 0xC0:
+                        off += 2
+                    else:
+                        while data[off]:
+                            off += data[off] + 1
+                        off += 1
+                    rtype, _cls, _ttl, rdlen = struct.unpack(">HHIH", data[off:off + 10])
+                    off += 10
+                    rdata = data[off:off + rdlen]
+                    off += rdlen
+                    if rtype == 1 and rdlen == 4:
+                        ips.append(".".join(str(b) for b in rdata))
+            except (IndexError, struct.error):
+                continue
+            if ips:
+                return sorted(set(ips))
+    return []
+
+
+def sys_ips(name):
+    try:
+        return sorted({i[4][0] for i in socket.getaddrinfo(name, None, socket.AF_INET)})
+    except OSError:
+        return []
+
+
+def narrowest(nets, addr):
+    """包含该地址的最具体网段（/21 比 /16 更具体）"""
+    best = None
+    for n in nets:
+        if addr in n and (best is None or n.prefixlen > best.prefixlen):
+            best = n
+    return best
+
+
+def load_cats(cfg):
+    data = {"cidrs": {}, "resolved_at": {}, "global": {}, "clients": {}, "errors": {}}
+    try:
+        with open(cfg["cats_file"], "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        for k in list(data):
+            if isinstance(raw.get(k), dict):
+                data[k] = raw[k]
+    except (OSError, ValueError):
+        pass
+    for cid in CAT_IDS:
+        if data["global"].get(cid) not in ("follow", "direct", "vpn"):
+            data["global"][cid] = "follow"
+    return data
+
+
+def save_cats(cfg, data):
+    path = cfg["cats_file"]
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def resolve_cats(cfg, data, only=None):
+    """把每个分类的域名解析成国内网段；识别不了的（海外节点）直接跳过，不硬塞路由"""
+    cn = cidr_list(cfg["cn_cidr_file"])
+    apn = cidr_list(cfg["cn_apnic_file"])
+    now = int(time.time())
+    def one(domain):
+        """单个域名 → (网段集合, 是否解析失败, 跳过的海外 IP 数)"""
+        ips = dns_a(domain) or sys_ips(domain)
+        if not ips:
+            return domain, set(), True, 0
+        got, unknown = set(), 0
+        for ip in ips:
+            try:
+                a = ipaddress.ip_address(ip)
+            except ValueError:
+                continue
+            n = narrowest(cn, a) or narrowest(apn, a)
+            if n is None:
+                unknown += 1
+            elif n.prefixlen < CAT_MAX_PREFIX:
+                got.add(ipaddress.ip_network("%s/%d" % (ip, CAT_MAX_PREFIX), strict=False))
+            else:
+                got.add(n)
+        return domain, got, False, unknown
+
+    for cid in (only or CAT_IDS):
+        blocks, failed, unknown = set(), [], 0
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            results = list(ex.map(one, CAT_DOMAINS[cid]))
+        for domain, got, bad, unk in results:
+            blocks |= got
+            unknown += unk
+            if bad:
+                failed.append(domain)
+        data["cidrs"][cid] = [str(n) for n in ipaddress.collapse_addresses(blocks)]
+        data["resolved_at"][cid] = now
+        data["errors"][cid] = {"failed": failed, "unknown": unknown}
+
+
+def base_nets(cfg):
+    """当前「网段分类」实际会下发的国内直连网段"""
+    if read_split_mode(cfg) != "china-direct":
+        return []
+    maxp = read_route_max_prefix(cfg)
+    nets = cidr_list(cfg["cn_cidr_file"])
+    return nets if maxp <= 0 else [n for n in nets if n.prefixlen <= maxp]
+
+
+def cat_push_lines(cfg, modes, data):
+    """按分类设置算出要额外 push 的 route 行（跨分类去重）"""
+    bases = base_nets(cfg)
+    lines = []
+    for cid in CAT_IDS:
+        mode = modes.get(cid, "follow")
+        if mode not in ("direct", "vpn"):
+            continue
+        for s in data["cidrs"].get(cid) or []:
+            try:
+                n = ipaddress.ip_network(s)
+            except ValueError:
+                continue
+            if mode == "direct" and any(n.subnet_of(b) for b in bases):
+                continue          # 基础已经直连，不用重复下发
+            gw = "net_gateway" if mode == "direct" else "vpn_gateway"
+            lines.append('push "route %s %s %s"' % (n.network_address, n.netmask, gw))
+    return list(dict.fromkeys(lines))
+
+
+def ccd_names(cfg):
+    """需要生成 ccd 的 CN 列表：所有客户端 + 共享配置（如果有）"""
+    names = [c["name"] for c in list_clients(cfg)]
+    if os.path.isfile(os.path.join(cfg["clients_dir"], "shared.ovpn")):
+        names.append("shared")
+    return names
+
+
+def ccd_ready(cfg):
+    """server.conf 是否已启用 client-config-dir——没启用时 ccd 写了也不生效"""
+    try:
+        with open(cfg.get("server_conf", "/etc/openvpn/server/server.conf"),
+                  "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.strip().startswith("client-config-dir "):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def sync_ccd(cfg, names=None):
+    """按当前分类设置重写 client-config-dir；返回写入的文件数"""
+    data = load_cats(cfg)
+    d = cfg["ccd_dir"]
+    os.makedirs(d, exist_ok=True)
+    n = 0
+    for name in (names or ccd_names(cfg)):
+        modes = data["clients"].get(name) or data["global"]
+        lines = cat_push_lines(cfg, modes, data)
+        path = os.path.join(d, name)
+        if lines:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("# 由面板按「业务分类」生成，%d 条\n" % len(lines))
+                f.write("\n".join(lines) + "\n")
+            n += 1
+        elif os.path.exists(path):
+            os.remove(path)
+    return n
+
+
+def cat_state_label(modes):
+    on = [CAT_NAME[c] for c in CAT_IDS if modes.get(c) in ("direct", "vpn")]
+    return "、".join(on) if on else "跟随全局"
+
+
+def card_cats(cfg):
+    data = load_cats(cfg)
+    bases = base_nets(cfg)
+    rows = ""
+    direct_total = vpn_total = 0
+    for cid in CAT_IDS:
+        nets = data["cidrs"].get(cid) or []
+        direct = 0
+        for s in nets:
+            try:
+                n = ipaddress.ip_network(s)
+            except ValueError:
+                continue
+            if not any(n.subnet_of(b) for b in bases):
+                direct += 1
+        mode = data["global"].get(cid, "follow")
+        if mode == "direct":
+            direct_total += direct
+        elif mode == "vpn":
+            vpn_total += len(nets)
+        at = data["resolved_at"].get(cid)
+        when = time.strftime("%m-%d %H:%M", time.localtime(at)) if at else "未解析"
+        err = data["errors"].get(cid) or {}
+        if isinstance(err, list):          # 兼容旧格式
+            err = {"failed": err, "unknown": 0}
+        if err.get("failed"):
+            when += ' <span class="tag off">%d 个域名解析失败</span>' % len(err["failed"])
+        if err.get("unknown"):
+            when += ' <span class="tag">跳过 %d 个海外 IP</span>' % err["unknown"]
+        opts = ""
+        cur = data["global"].get(cid, "follow")
+        for val, label in CAT_MODES:
+            opts += ('<option value="%s"%s>%s</option>'
+                     % (val, " selected" if val == cur else "", label))
+        rows += ('<tr><td>%s</td><td class=hint>%d</td><td class=num>%d</td>'
+                 '<td class=hint>%s</td><td><select name="cat_%s" style="min-width:120px">%s'
+                 '</select></td></tr>'
+                 % (html.escape(CAT_NAME[cid]), len(CAT_DOMAINS[cid]),
+                    len(nets), when, cid, opts))
+
+    # 每客户端覆盖：默认跟随全局，单独设置后按客户端的来
+    cl_rows = ""
+    for c in list_clients(cfg):
+        name = c["name"]
+        own = data["clients"].get(name)
+        cur = own or data["global"]
+        sel = ""
+        for cid in CAT_IDS:
+            opts = ""
+            for val, label in CAT_MODES:
+                opts += ('<option value="%s"%s>%s%s</option>'
+                         % (val, " selected" if cur.get(cid, "follow") == val else "",
+                            label, "" if val == "follow" else ""))
+            sel += ('<label class="check" style="margin:2px 12px 2px 0">%s'
+                    '<select name="cat_%s" style="min-width:110px;padding:4px 6px">%s</select>'
+                    '</label>' % (html.escape(CAT_NAME[cid]), cid, opts))
+        state = ("<span class=\"tag\">%s</span>" % html.escape(cat_state_label(own))
+                 if own else '<span class="tag">跟随全局</span>')
+        cl_rows += (
+            '<details style="margin-top:8px"><summary style="cursor:pointer;font-size:13px">'
+            '%s %s</summary>'
+            '<form method=post action="/cats/client" style="margin:8px 0 0">'
+            '<input type="hidden" name="cn" value="%s">'
+            '<div class="row" style="gap:0 8px">%s</div>'
+            '<div class="row" style="margin-top:8px">'
+            '<button class="primary">保存该客户端</button>'
+            '<button name="reset" value="1">恢复跟随全局</button></div></form></details>'
+            % (html.escape(name), state, html.escape(name), sel))
+    if not cl_rows:
+        cl_rows = '<div class="hint">还没有客户端。</div>'
+
+    ready_hint = ""
+    if not ccd_ready(cfg):
+        ready_hint = ('<div class="msg warn" style="margin:0 0 12px">服务端还没启用 '
+                      '<code>client-config-dir</code>，分类路由暂时不会下发。'
+                      '第一次保存时会自动补上并重启一次服务端。</div>')
+    return f"""
+<div class="card">
+  <h2>业务分类 <span class="tag">叠加在网段分类之上</span></h2>
+  {ready_hint}
+  <div class="hint" style="margin:-6px 0 12px">
+    网段分类决定「国内大段整体直连到什么粗细」，这里决定「某类业务单独怎么办」。
+    <b>强制直连</b>只补基础没有的更具体网段；<b>强制走 VPN</b>会下发比基础更具体的
+    <code>vpn_gateway</code> 路由，用最长前缀把这类业务盖回隧道（比如要看海外版视频）。
+    每个分类只有几条到十几条路由，对控制消息几乎没有影响。
+  </div>
+  <form method=post action="/cats/global">
+  <table>
+    <tr><th>分类</th><th>域名</th><th>网段</th><th>最近解析</th><th>全局默认</th></tr>
+    {rows}
+  </table>
+  <div class="row" style="margin-top:12px">
+    <button class="primary">保存并下发</button>
+    <span class="hint" style="margin:0">全局设置下额外下发：直连 {direct_total} 条、走 VPN {vpn_total} 条</span>
+  </div>
+  </form>
+  <form method=post action="/cats/resolve" style="margin-top:10px">
+    <button>重新解析全部域名</button>
+    <span class="hint" style="margin:0 0 0 8px">保存时会自动解析超过 24 小时的分类</span>
+  </form>
+  <div class="subdiv"></div>
+  <div class="subhead">每客户端覆盖 <span class="tag">不设则跟随全局</span></div>
+  {cl_rows}
 </div>
 """
 
@@ -2297,6 +2667,7 @@ def dashboard(cfg, msg="", err="", warn="", probe=""):
             + card_services(cfg)
             + card_mode(cfg)
             + card_precision(cfg)
+            + card_cats(cfg)
             + card_limits(cfg, online)
             + card_routes(cfg, probe)
             + card_whitelist(cfg, domains)
@@ -2863,6 +3234,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.go("err", "创建失败: " + out)
                 return
             msg = "客户端 %s 已创建" % name
+            try:
+                sync_ccd(cfg, [name])       # 新客户端也要拿到分类路由
+            except OSError:
+                pass
             password = form.get("password", "")
             if password:
                 if len(password) < 6:
@@ -3001,6 +3376,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.go("err", "保存精度失败: " + out)
                 return
             aok, aout = apply_split_routes(cfg)
+            try:
+                sync_ccd(cfg)          # 基础集合变了，分类的增量要重算
+            except OSError:
+                pass
             audit(cfg, ip, "split-precision", "%s -> %s"
                   % (val, "ok" if aok else aout[-80:]))
             if not aok:
@@ -3014,6 +3393,75 @@ class Handler(BaseHTTPRequestHandler):
                          "OpenVPN Connect 会握手失败，桌面 C 客户端不受影响" % stat["kb"])
             self.go("msg", "分流精度已改为 %s，规则已重新下发，"
                            "客户端不用重新下载配置%s" % (label, extra))
+            return
+
+        if path == "/cats/global":
+            data = load_cats(cfg)
+            for cid in CAT_IDS:
+                val = form.get("cat_" + cid, "follow")
+                data["global"][cid] = val if val in ("follow", "direct", "vpn") else "follow"
+            fresh = [cid for cid in CAT_IDS
+                     if not data["cidrs"].get(cid)
+                     or time.time() - (data["resolved_at"].get(cid) or 0) > 86400]
+            if fresh:
+                resolve_cats(cfg, data, fresh)
+            save_cats(cfg, data)
+            need_restart = not ccd_ready(cfg)
+            n = sync_ccd(cfg)
+            audit(cfg, ip, "cats-global",
+                  ",".join(cid + "=" + data["global"][cid] for cid in CAT_IDS
+                           if data["global"][cid] != "follow") or "all-follow")
+            if need_restart:
+                aok, aout = apply_split_routes(cfg)
+                if not aok:
+                    self.go("err", "分类已保存，但下发失败: " + aout)
+                    return
+                self.go("msg", "业务分类已保存。首次使用需要给服务端加 client-config-dir，"
+                               "已重新下发并重启（现有连接会断一次），客户端不用重新下载配置")
+                return
+            self.go("msg", "业务分类已保存并下发到 %d 个客户端配置（ccd），"
+                           "重连后生效，不用重新下载 .ovpn" % n)
+            return
+
+        if path == "/cats/resolve":
+            data = load_cats(cfg)
+            resolve_cats(cfg, data)
+            save_cats(cfg, data)
+            sync_ccd(cfg)
+            bad = sum(1 for cid in CAT_IDS if data["errors"].get(cid))
+            audit(cfg, ip, "cats-resolve", "%d 个分类有解析失败" % bad)
+            self.go("msg", "已重新解析全部分类域名%s"
+                    % ("，其中 %d 个分类有域名解析失败（见表格）" % bad if bad else ""))
+            return
+
+        if path == "/cats/client":
+            cn = form.get("cn", "").strip()
+            data = load_cats(cfg)
+            if cn not in ccd_names(cfg):
+                self.go("err", "客户端不存在: " + cn)
+                return
+            if form.get("reset"):
+                data["clients"].pop(cn, None)
+                audit(cfg, ip, "cats-client", "%s -> 跟随全局" % cn)
+                msg = "「%s」已恢复跟随全局" % cn
+            else:
+                modes = {}
+                for cid in CAT_IDS:
+                    val = form.get("cat_" + cid, "follow")
+                    if val in ("direct", "vpn"):
+                        modes[cid] = val
+                if modes:
+                    data["clients"][cn] = modes
+                else:
+                    data["clients"].pop(cn, None)
+                audit(cfg, ip, "cats-client", "%s -> %s" % (cn, modes or "跟随全局"))
+                msg = "「%s」的分类设置已保存" % cn
+            fresh = [cid for cid in CAT_IDS if not data["cidrs"].get(cid)]
+            if fresh:
+                resolve_cats(cfg, data, fresh)
+            save_cats(cfg, data)
+            sync_ccd(cfg, [cn])
+            self.go("msg", msg + "，该客户端重连后生效")
             return
 
         if path == "/limits/default":
@@ -3069,6 +3517,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             ok, out = revoke_client(cfg, name)
             audit(cfg, ip, "client-revoke", "%s -> %s" % (name, "ok" if ok else out[-80:]))
+            if ok:
+                try:
+                    os.remove(os.path.join(cfg["ccd_dir"], name))
+                except OSError:
+                    pass
             self.go("msg" if ok else "err",
                     "客户端 %s 已吊销，配置已删除" % name if ok else "吊销失败: " + out)
             return
