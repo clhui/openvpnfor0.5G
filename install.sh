@@ -46,7 +46,12 @@ confirm_switch_if_needed() {
     echo "======================================================================"
 
     if [[ "$AUTO_YES" == false ]]; then
-      read -r -p "确认要执行平滑版本切换吗？[y/N]: " reply
+      if [[ -r /dev/tty ]]; then
+        read -r -p "确认要执行平滑版本切换吗？[y/N]: " reply < /dev/tty
+      else
+        echo "非交互式终端，默认取消操作。如需跳过确认，请传入 -y 参数。" >&2
+        exit 1
+      fi
       if [[ ! "$reply" =~ ^[Yy]$ ]]; then
         echo "已取消操作。"
         exit 0
