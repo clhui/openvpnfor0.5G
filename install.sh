@@ -27,6 +27,7 @@ AUTO_YES=false
 IS_FRESH_INSTALL=false
 VERSION_SET=false
 FORCE=false
+SETUP_FIREWALL=false
 
 # ---------------------------------------------------------------------------
 # 基础工具函数
@@ -37,11 +38,13 @@ die()  { printf '❌ %s\n' "$*" >&2; exit 1; }
 
 usage() {
   cat <<'USAGE'
-用法: sudo bash deploy-openvpn-as.sh [版本号] [-y|--yes] [-f|--force] [-h|--help]
+用法: sudo bash deploy-openvpn-as.sh [版本号] [-y|--yes] [-f|--force] [--firewall] [-h|--help]
 
   版本号        目标 Access Server 版本，默认 3.2.1，形如 2.13.1
   -y, --yes     跳过交互确认
   -f, --force   即使已是指定版本也强制重装
+  --firewall    系统无活动防火墙时，自动安装并启用 ufw/firewalld 并放行端口
+                （默认不启用，避免把自己锁在门外）
   -h, --help    显示本帮助
 
 环境变量:
@@ -67,6 +70,9 @@ parse_args() {
         ;;
       -f|--force)
         FORCE=true
+        ;;
+      --firewall)
+        SETUP_FIREWALL=true
         ;;
       -h|--help)
         usage
@@ -186,7 +192,11 @@ confirm_switch_if_needed() {
     log "未检测到已安装的 OpenVPN Access Server，将执行全新安装 (${TARGET_AS_VERSION})"
     log "即将执行的操作:"
     log "  1. 如无 swap，创建 ${SWAP_SIZE_MB}MB swap 文件"
-    log "  2. 在现有防火墙中放行 943/tcp、443/tcp、1194/udp（不会关闭防火墙）"
+    if [[ "$SETUP_FIREWALL" == true ]]; then
+      log "  2. 无活动防火墙时自动安装并启用，放行 SSH/943/443/1194（不会关闭已有防火墙）"
+    else
+      log "  2. 仅在已有防火墙中放行 943/tcp、443/tcp、1194/udp（不会关闭也不会新建防火墙）"
+    fi
     log "  3. 下载并运行官方安装脚本"
     log "  4. 安装完成后锁定版本，防止被自动升级"
     log "======================================================================"
@@ -300,6 +310,81 @@ ensure_swap() {
 # ---------------------------------------------------------------------------
 # 防火墙：放行端口，而不是关闭防火墙
 # ---------------------------------------------------------------------------
+# 探测 SSH 端口，避免启用防火墙后把自己锁在门外
+detect_ssh_port() {
+  local p=""
+  if command -v ss >/dev/null 2>&1; then
+    p=$(ss -lntp 2>/dev/null | awk '/sshd/ {print $4}' | sed 's/.*://' | grep -E '^[0-9]+$' | sort -u | head -1 || true)
+  fi
+  if [[ -z "$p" ]] && command -v netstat >/dev/null 2>&1; then
+    p=$(netstat -lntp 2>/dev/null | awk '/sshd/ {print $4}' | sed 's/.*://' | grep -E '^[0-9]+$' | sort -u | head -1 || true)
+  fi
+  if [[ -z "$p" ]] && [[ -r /etc/ssh/sshd_config ]]; then
+    p=$(grep -iE '^[[:space:]]*Port[[:space:]]+' /etc/ssh/sshd_config 2>/dev/null | awk '{print $2}' | head -1 || true)
+  fi
+  printf '%s\n' "${p:-22}"
+}
+
+# 安装并启用 ufw（仅 Debian/Ubuntu）
+enable_ufw() {
+  if ! command -v ufw >/dev/null 2>&1; then
+    if ! command -v apt-get >/dev/null 2>&1; then
+      warn "当前系统无 apt-get，无法自动安装 ufw。请手动配置防火墙。"
+      return 1
+    fi
+    log "  正在安装 ufw..."
+    apt-get update -qq >/dev/null 2>&1 || true
+    if ! apt-get install -y ufw >/dev/null 2>&1; then
+      warn "ufw 安装失败，已跳过防火墙配置（不影响 VPN 使用）。"
+      return 1
+    fi
+  fi
+
+  local ssh_port
+  ssh_port=$(detect_ssh_port)
+  log "  放行 SSH 端口 ${ssh_port}/tcp（防止被锁在门外）"
+  ufw allow "${ssh_port}/tcp" >/dev/null 2>&1
+
+  local p
+  for p in 943 443; do ufw allow "${p}/tcp" >/dev/null 2>&1; done
+  ufw allow 1194/udp >/dev/null 2>&1
+
+  ufw default deny incoming >/dev/null 2>&1
+  ufw default allow outgoing >/dev/null 2>&1
+  ufw --force enable >/dev/null 2>&1
+
+  log "  ufw 已启用，当前规则:"
+  ufw status 2>/dev/null | sed 's/^/    /'
+  return 0
+}
+
+# 安装并启用 firewalld（仅 RHEL 系）
+enable_firewalld() {
+  if ! command -v firewall-cmd >/dev/null 2>&1; then
+    if command -v dnf >/dev/null 2>&1; then
+      dnf install -y firewalld >/dev/null 2>&1 || { warn "firewalld 安装失败，已跳过。"; return 1; }
+    elif command -v yum >/dev/null 2>&1; then
+      yum install -y firewalld >/dev/null 2>&1 || { warn "firewalld 安装失败，已跳过。"; return 1; }
+    else
+      warn "当前系统无 dnf/yum，无法自动安装 firewalld。请手动配置防火墙。"
+      return 1
+    fi
+  fi
+
+  systemctl enable --now firewalld >/dev/null 2>&1 || true
+
+  local ssh_port
+  ssh_port=$(detect_ssh_port)
+  log "  放行 SSH 端口 ${ssh_port}/tcp（防止被锁在门外）"
+
+  firewall-cmd --permanent --add-port="${ssh_port}/tcp" >/dev/null 2>&1
+  firewall-cmd --permanent --add-port=943/tcp --add-port=443/tcp --add-port=1194/udp >/dev/null 2>&1
+  firewall-cmd --reload >/dev/null 2>&1
+
+  log "  firewalld 已启用，放行: ${ssh_port}/tcp, 943/tcp, 443/tcp, 1194/udp"
+  return 0
+}
+
 open_required_ports() {
   local ports_tcp="943 443" ports_udp="1194"
   local handled=false
@@ -319,10 +404,25 @@ open_required_ports() {
     handled=true
   fi
 
-  if [[ "$handled" == false ]]; then
-    log "未检测到活动防火墙，跳过端口配置（脚本不会关闭任何防火墙）。"
-  else
+  if [[ "$handled" == true ]]; then
     log "端口放行完成: 943/tcp, 443/tcp, 1194/udp"
+    return 0
+  fi
+
+  # 没有任何活动防火墙
+  if [[ "$SETUP_FIREWALL" != true ]]; then
+    log "未检测到活动防火墙，跳过端口配置（脚本不会关闭任何防火墙）。"
+    log "如需自动安装并启用防火墙，请追加 --firewall 参数。"
+    return 0
+  fi
+
+  log "未检测到活动防火墙，正在按 --firewall 要求启用..."
+  if command -v apt-get >/dev/null 2>&1; then
+    enable_ufw || true
+  elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+    enable_firewalld || true
+  else
+    warn "未识别到包管理器，无法自动配置防火墙。"
   fi
 }
 
