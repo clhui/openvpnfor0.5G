@@ -84,6 +84,7 @@ def load_config():
     cfg.setdefault("auth_script", "/usr/local/sbin/openvpn-ce-auth.py")
     cfg.setdefault("users_file", "/etc/openvpn/ce-users.conf")
     cfg.setdefault("nopass_file", "/etc/openvpn/ce-nopass.conf")
+    cfg.setdefault("server_conf", "/etc/openvpn/server/server.conf")
     cfg.setdefault("cn_cidr_file", "/etc/openvpn/ce-cn-cidrs.txt")
     cfg.setdefault("foreign_cidr_file", "/etc/openvpn/ce-foreign-cidrs.txt")
     cfg.setdefault("services", ["openvpn-server@server", "dnsmasq", "openvpn-panel"])
@@ -700,6 +701,88 @@ def read_route_max_prefix(cfg):
     return 20
 
 
+def write_route_max_prefix(cfg, value):
+    """把 ROUTE_MAX_PREFIX 写回 ce-install.conf（0 表示不裁剪，即 100%）"""
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return False, "精度必须是整数"
+    if value < 0 or value > 32:
+        return False, "精度范围 0-32（0 表示不裁剪）"
+    path = cfg["install_conf"]
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        return False, "读不到 %s: %s" % (path, e)
+    hit = False
+    for i, line in enumerate(lines):
+        if line.startswith("ROUTE_MAX_PREFIX="):
+            lines[i] = "ROUTE_MAX_PREFIX=%d" % value
+            hit = True
+    if not hit:
+        lines.append("ROUTE_MAX_PREFIX=%d" % value)
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError as e:
+        return False, "写入失败: %s" % e
+    return True, "ok"
+
+
+def _mask_to_prefix(mask):
+    try:
+        return sum(bin(int(x)).count("1") for x in mask.split("."))
+    except ValueError:
+        return 0
+
+
+def server_push_lines(cfg):
+    """把服务端实际下发的路由整理成 (网段, 走向) 列表"""
+    out = []
+    try:
+        with open(cfg["server_conf"], "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.startswith('push "route '):
+                    continue
+                parts = line.strip().split()
+                if len(parts) < 4:
+                    continue
+                net, mask = parts[2], parts[3]
+                if "net_gateway" in line:
+                    via = "直连"
+                elif "vpn_gateway" in line:
+                    via = "VPN"
+                else:
+                    via = "?"
+                out.append(("%s/%d" % (net, _mask_to_prefix(mask)), via))
+    except OSError:
+        pass
+    return out
+
+
+def server_push_stats(cfg):
+    """统计服务端实际下发的路由：net_gateway（直连）/ vpn_gateway（走 VPN）"""
+    stats = {"direct": 0, "vpn": 0, "total": 0, "exists": False}
+    try:
+        with open(cfg["server_conf"], "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.startswith('push "route '):
+                    continue
+                stats["total"] += 1
+                if "net_gateway" in line:
+                    stats["direct"] += 1
+                elif "vpn_gateway" in line:
+                    stats["vpn"] += 1
+        stats["exists"] = True
+    except OSError:
+        pass
+    return stats
+
+
 def route_decision(cfg, ip_str):
     """判定单个 IP 的实际走向。
 
@@ -1249,7 +1332,8 @@ def page(title, body, authed=True):
     if authed:
         nav = ('<div class="top"><div><h1>OpenVPN 管理面板</h1>'
                '<div class="sub" style="margin:0">客户端 · 分流 · 运维</div></div>'
-               '<div><a class="btn" href="/lab">实验台</a> '
+               '<div><a class="btn" href="/rules">生效清单</a> '
+               '<a class="btn" href="/lab">实验台</a> '
                '<a class="btn" href="/audit">审计日志</a> '
                '<a class="btn" href="/logout">退出</a></div></div>')
     return (
@@ -1570,6 +1654,147 @@ def card_routes(cfg, probe=""):
 """
 
 
+def precision_choices():
+    """精度选项：(值, 名称, 说明)"""
+    return [
+        (0, "100%（完整清单）", "不裁剪，国内段一条不落；下发体积最大，连接时多花几秒"),
+        (24, "/24 及更粗", "只丢 /25 以下的碎片，精度接近 100%"),
+        (20, "/20 及更粗（默认）", "均衡：条数约两千，绝大多数场景够用"),
+        (16, "/16 及更粗", "很省，但小的国内段会被漏掉、误走 VPN"),
+        (12, "/12 及更粗", "最省，只适合只在意「大块国内直连」的场景"),
+    ]
+
+
+def card_precision(cfg):
+    cur = read_route_max_prefix(cfg)
+    opts = ""
+    for val, name, desc in precision_choices():
+        sel = " selected" if val == cur else ""
+        opts += ('<option value="%d"%s>%s — %s</option>'
+                 % (val, sel, html.escape(name), html.escape(desc)))
+    return f"""
+<div class="card">
+  <h2>分流精度 <span class="tag">{"100%" if cur == 0 else "/%d 及更粗" % cur}</span></h2>
+  <div class="hint" style="margin:-6px 0 12px">
+    控制「国内 IP 段」按多粗的网段下发。路由走服务端 push，
+    所以<b>选 100% 也不会撑大客户端配置</b>，只是连接时多传几十 KB。
+  </div>
+  <form method=post action="/split/precision" class="row">
+    <select name="prefix" style="flex:1">{opts}</select>
+    <button class="primary">保存并下发</button>
+  </form>
+  <div class="hint">保存后自动重算并重启服务端，客户端不用重新下载配置。</div>
+</div>
+"""
+
+
+def rules_page(cfg, msg="", err=""):
+    mode = read_split_mode(cfg)
+    maxp = read_route_max_prefix(cfg)
+    stats = server_push_stats(cfg)
+    domains = read_whitelist(cfg)
+    routes = cfg.get("routes", [])
+
+    cn_total = len(cidr_list(cfg["cn_cidr_file"])) if os.path.isfile(cfg["cn_cidr_file"]) else 0
+    foreign_total = (len(cidr_list(cfg["foreign_cidr_file"]))
+                     if os.path.isfile(cfg["foreign_cidr_file"]) else 0)
+
+    head = ""
+    if msg:
+        head += '<div class="msg ok">%s</div>' % html.escape(msg)
+    if err:
+        head += '<div class="msg err">%s</div>' % html.escape(err)
+
+    if mode == "china-direct":
+        mode_txt = ("国内 IP 段直连（net_gateway），其余全部走 VPN")
+        keep_txt = ("全部 %d 条" % cn_total if maxp == 0
+                    else "只下发 /%d 及更粗的，更细的丢弃" % maxp)
+    elif mode == "foreign":
+        mode_txt = "只把内置国外网段 + 自定义「走 VPN」规则送进隧道，其余直连"
+        keep_txt = "按内置国外网段清单下发"
+    else:
+        mode_txt = "全局代理：所有流量走 VPN，没有例外"
+        keep_txt = "—"
+
+    # 内置规则
+    builtin = (
+        '<table><tr><th>来源</th><th>条数</th><th>说明</th></tr>'
+        '<tr><td>内置国内 IP 段</td><td class=num>%d</td>'
+        '<td>%s；实际下发 <b>%d</b> 条</td></tr>'
+        '<tr><td>内置国外网段</td><td class=num>%d</td>'
+        '<td>foreign 模式使用</td></tr>'
+        '<tr><td colspan=2>服务端 push 合计</td>'
+        '<td>直连 <b>%d</b> 条 / 走 VPN <b>%d</b> 条（共 %d 条）</td></tr>'
+        '</table>'
+        % (cn_total, html.escape(keep_txt), stats["direct"],
+           foreign_total, stats["direct"], stats["vpn"], stats["total"]))
+
+    # 自定义规则
+    if routes:
+        rrows = "".join(
+            '<tr><td class=mono>%s</td><td class=mono>%s</td><td>%s</td></tr>'
+            % (html.escape(e["target"]), html.escape(", ".join(e.get("ips", [])) or "-"),
+               "走 VPN" if e.get("via") == "vpn" else "直连")
+            for e in routes)
+        rtable = ('<table><tr><th>目标</th><th>解析到的 IP</th><th>走向</th></tr>'
+                  '%s</table>' % rrows)
+    else:
+        rtable = '<div class="empty">没有自定义规则。</div>'
+
+    # 域名白名单
+    if domains:
+        drows = "".join('<tr><td class=mono>%s</td></tr>' % html.escape(d)
+                        for d in domains)
+        dtable = '<table><tr><th>域名</th></tr>%s</table>' % drows
+        dnote = ""
+    else:
+        dtable = '<div class="empty">白名单为空。</div>'
+        dnote = ""
+
+    # 实际下发清单（折叠，默认收起）
+    pushed = server_push_lines(cfg)
+    if pushed:
+        lines_txt = "\n".join("%-20s %s" % (net, via) for net, via in pushed)
+        full_list = (
+            '<details style="margin-top:12px">'
+            '<summary style="cursor:pointer;font-size:13px">'
+            '展开全部 %d 条实际下发的网段</summary>'
+            '<pre class="mono" style="margin-top:10px;max-height:420px">%s</pre>'
+            '</details>' % (len(pushed), html.escape(lines_txt)))
+    else:
+        full_list = '<div class="empty">读不到服务端配置里的 push 路由。</div>'
+
+    return page("生效清单", head + f"""
+<div class="card">
+  <h2>当前分流策略 <span class="tag">{html.escape(mode)}</span></h2>
+  <div class="hint" style="margin:-6px 0 12px">{html.escape(mode_txt)}</div>
+  {builtin}
+  {full_list}
+  <div class="row" style="margin-top:12px">
+    <a class="btn" href="/rules/cn.txt">导出实际下发的网段清单</a>
+    <a class="btn" href="/">返回面板</a>
+  </div>
+</div>
+
+<div class="card">
+  <h2>域名白名单 <span class="tag">{len(domains)} 个</span></h2>
+  <div class="hint" style="margin:-6px 0 12px">
+    仅「白名单管控」模式下参与阻断；分流模式下不生效，只是留档。
+  </div>
+  {dtable}
+  {dnote}
+</div>
+
+<div class="card">
+  <h2>自定义规则 <span class="tag">{len(routes)} 条</span></h2>
+  <div class="hint" style="margin:-6px 0 12px">
+    这些优先级最高，域名在保存时解析成 IP 后写进服务端 push。
+  </div>
+  {rtable}
+</div>
+""")
+
+
 def card_whitelist(cfg, domains):
     split_on = (cfg.get("dns_mode", "split") == "split")
     if domains:
@@ -1698,6 +1923,7 @@ def dashboard(cfg, msg="", err="", warn="", probe=""):
             + card_online(cfg, online)
             + card_services(cfg)
             + card_mode(cfg)
+            + card_precision(cfg)
             + card_routes(cfg, probe)
             + card_whitelist(cfg, domains)
             + card_security(cfg, plaintext)
@@ -2052,6 +2278,32 @@ class Handler(BaseHTTPRequestHandler):
             ))
             return
 
+        if path == "/rules":
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            self.send_html(rules_page(
+                cfg,
+                msg=(qs.get("msg") or [""])[0],
+                err=(qs.get("err") or [""])[0]))
+            return
+
+        if path == "/rules/cn.txt":
+            # 直接把服务端实际 push 的路由导成文本，方便核对
+            lines = []
+            try:
+                with open(cfg["server_conf"], "r", encoding="utf-8",
+                          errors="replace") as f:
+                    for line in f:
+                        if line.startswith('push "route '):
+                            lines.append(line.strip())
+            except OSError as e:
+                self.send_html(page("错误", '<div class="msg err">读不到服务端配置: %s</div>'
+                                    % html.escape(str(e))), 500)
+                return
+            data = ("# 服务端实际下发的路由（共 %d 条）\n" % len(lines)
+                    + "\n".join(lines) + "\n").encode("utf-8")
+            self.send_bytes(data, "text/plain; charset=utf-8", "routes.txt")
+            return
+
         if path == "/audit":
             self.send_html(audit_page(cfg, read_audit(cfg, 200)))
             return
@@ -2207,9 +2459,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if read_auth_mode(cfg) != "on":
                 self.go("warn", "%s 的密码已保存，但密码认证还没开启，目前不生效" % name)
-            else:
-                self.go("msg", "%s 的密码已更新（用户名 %s），不用重新下载配置"
-                        % (name, name))
+                return
+            # 配置里写着旧密码的，必须同步重写，否则那份配置立刻连不上
+            if has_embedded(cfg, name):
+                eok, eout = embed_from_store(cfg, name)
+                audit(cfg, ip, "client-embed", "%s (passwd后同步) -> %s"
+                      % (name, "ok" if eok else eout[-60:]))
+                if eok:
+                    self.go("msg", "%s 的密码已更新，配置里的凭据也同步重写了，"
+                                   "请重新下载" % name)
+                else:
+                    self.go("warn", "%s 的密码已更新，但重写配置失败: %s；"
+                                    "请点「下载免登录」重新生成" % (name, eout))
+                return
+            self.go("msg", "%s 的密码已更新（用户名 %s），不用重新下载配置"
+                    % (name, name))
             return
 
         if path == "/clients/embed":
@@ -2289,6 +2553,24 @@ class Handler(BaseHTTPRequestHandler):
             self.go("msg" if ok else "err",
                     "%s 已续期到 %s 天后，需要重新下载配置" % (name, days)
                     if ok else "续期失败: " + out)
+            return
+
+        if path == "/split/precision":
+            val = form.get("prefix", "").strip()
+            ok, out = write_route_max_prefix(cfg, val)
+            if not ok:
+                audit(cfg, ip, "split-precision", "%s -> %s" % (val, out))
+                self.go("err", "保存精度失败: " + out)
+                return
+            aok, aout = apply_split_routes(cfg)
+            audit(cfg, ip, "split-precision", "%s -> %s"
+                  % (val, "ok" if aok else aout[-80:]))
+            if not aok:
+                self.go("err", "精度已保存，但下发失败: " + aout)
+                return
+            self.go("msg", "分流精度已改为 %s，规则已重新下发，"
+                           "客户端不用重新下载配置"
+                    % ("100%（完整清单）" if int(val) == 0 else "/%d 及更粗" % int(val)))
             return
 
         if path == "/auth/mode":

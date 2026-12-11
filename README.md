@@ -249,11 +249,17 @@ sudo bash openvpn-ce.sh install --split china-direct --clients phone,laptop
   早期版本把 1979 条 `route` 写进配置文件，会到 86 KB，OpenVPN Connect 导入时直接报
   `ERR_INVALID_CONFIG: option_error: profile is too large`（真实上限远低于文档说的 256 KB）。
   改成服务端下发后配置小到任何客户端都能导入，而且改分流规则不用让所有人重新下载配置。
-- 清单共 7456 段，默认只下发前缀 `/20` 及以内的 1979 个大段，覆盖 98.9% 的国内 IP 空间；
-  被省略的 1.1% 零碎网段会走 VPN，只影响速度不影响可用性。
-  现在没有配置文件体积限制了，想要更准可以用 `--route-prefix 22`（约 5000 条）或 `--route-full`。
+- 清单共 **7456 段**。既然路由走服务端 push、不再受 `.ovpn` 体积限制，就**可以上 100%**：
+  实测 7456 条下发后服务端配置 380 KB，PUSH_REPLY 被 OpenVPN 自动切成 5 段
+  （`push-continuation`）传完，客户端约 6 秒完成连接、7456 条路由全部到位。
+- 精度可在面板「分流精度」里选：`100%` / `/24` / `/20`（默认）/ `/16` / `/12`，
+  保存后自动重算并重启，客户端不用重新下载。命令行对应 `--route-full`、`--route-prefix 22`。
+- `foreign` 模式不需要枚举「所有国外网段」：`china-direct` 下非国内地址自动走 VPN，
+  这比任何手工维护的国外清单都完整。
 - `foreign` 内置 Google/YouTube、Cloudflare（OpenAI、Claude）、GitHub、Telegram、X、Meta、Wikipedia、Netflix、AWS、Fastly、Discord 等网段，可按需增删。
 - 改了模式或裁剪精度执行 `apply-routes` 即可，`.ovpn` 不用重新下载。
+- 面板「**生效清单**」页把当前在用的规则摊开：模式与精度、国内段总数/实际下发条数、
+  全部下发网段（可展开或导出 `routes.txt`）、域名白名单、自定义规则。
 
 ### 子命令
 
