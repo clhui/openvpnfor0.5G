@@ -367,6 +367,8 @@ Wants=network-online.target
 Type=simple
 User=root
 Environment=PANEL_CONFIG=${PANEL_CONF}
+RuntimeDirectory=openvpn-panel
+RuntimeDirectoryMode=0700
 ExecStart=${py} ${PANEL_BIN}
 Restart=on-failure
 RestartSec=3

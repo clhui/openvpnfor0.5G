@@ -41,10 +41,11 @@ SESSION_TTL = 8 * 3600          # 会话有效期
 LOGIN_MAX_FAILS = 5             # 连续失败次数上限
 LOGIN_LOCK_SECONDS = 300        # 触发后锁定时长
 TOKEN_TTL = 300                 # 一次性下载链接有效期
+TOKEN_FILE = os.environ.get("PANEL_TOKEN_FILE", "/run/openvpn-panel/tokens.json")   # 令牌落盘，CLI 与面板共用
 
 _sessions = {}                  # token -> expire_ts
 _fails = {}                     # ip -> [count, lock_until]
-_dl_tokens = {}                 # token -> (name, expire_ts)
+_token_lock = threading.Lock()
 _cidr_cache = {}                # (path, mtime) -> [ip_network]
 CFG = {}
 
@@ -143,6 +144,72 @@ def totp_verify(secret, code, window=1):
 def otpauth_uri(secret, label="OpenVPN Panel"):
     return ("otpauth://totp/%s?secret=%s&issuer=OpenVPN&period=30&digits=6"
             % (urllib.parse.quote(label), secret))
+
+
+# ---------------------------------------------------------------------------
+# 一次性下载令牌（落盘，面板与 CLI 共用；重启后未用的令牌保留）
+# ---------------------------------------------------------------------------
+def _load_tokens():
+    try:
+        with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_tokens(data):
+    d = os.path.dirname(TOKEN_FILE)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = TOKEN_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, TOKEN_FILE)
+
+
+def issue_token(name, ttl=TOKEN_TTL):
+    """签发一次性令牌，返回 token"""
+    with _token_lock:
+        now = time.time()
+        data = {k: v for k, v in _load_tokens().items() if v[1] > now}
+        token = secrets.token_urlsafe(24)
+        data[token] = [name, now + ttl]
+        _save_tokens(data)
+    return token
+
+
+def consume_token(token):
+    """取出并作废令牌，返回客户端名称；无效返回 None"""
+    with _token_lock:
+        data = _load_tokens()
+        rec = data.pop(token, None)
+        _save_tokens(data)
+    if not rec:
+        return None
+    name, exp = rec
+    if exp < time.time():
+        return None
+    return name
+
+
+def guess_base_url(cfg):
+    """推断面板对外地址，用于拼下载链接"""
+    host = ""
+    try:
+        with open(cfg["install_conf"], "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VPN_PUBLIC_IP="):
+                    host = line.split("=", 1)[1].strip()
+                    break
+    except OSError:
+        pass
+    if not host:
+        host = cfg["bind"]
+    if host in ("0.0.0.0", "::", ""):
+        host = "<服务器IP>"
+    scheme = "https" if (cfg.get("tls_cert") and cfg.get("tls_key")) else "http"
+    return "%s://%s:%s" % (scheme, host, cfg["port"])
 
 
 # ---------------------------------------------------------------------------
@@ -612,6 +679,18 @@ def make_backup(cfg):
     return buf.getvalue()
 
 
+def make_clients_bundle(cfg):
+    """把所有 .ovpn 打成一个 tar.gz，方便一次下载"""
+    buf = io.BytesIO()
+    d = cfg["clients_dir"]
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        if os.path.isdir(d):
+            for name in sorted(os.listdir(d)):
+                if name.endswith(".ovpn"):
+                    tar.add(os.path.join(d, name), arcname=name)
+    return buf.getvalue()
+
+
 # ---------------------------------------------------------------------------
 # HTML
 # ---------------------------------------------------------------------------
@@ -729,11 +808,17 @@ def card_clients(cfg, clients):
 <div class="card">
   <h2>客户端配置 <span class="tag">autologin · 无需账号密码</span></h2>
   {table}
+  <div class="row" style="margin-top:14px">
+    <a class="btn" href="/download-all">打包下载全部（.tar.gz）</a>
+    <span class="hint" style="margin:0">一次拿全，解压后逐个导入</span>
+  </div>
   <form method=post action="/clients/new" class="row" style="margin-top:14px">
     <input type="text" name="name" placeholder="新客户端名称，如 phone / laptop" required>
     <button class="primary">新建</button>
   </form>
   <div class="hint">下载后直接导入客户端即可连接。吊销会删除配置并更新 CRL，立即失效。</div>
+  <div class="hint">服务器上也能直接取：<code>openvpn-panel.py --token phone</code> 生成一次性链接，
+  <code>openvpn-panel.py --bundle</code> 打包到 /root 供 scp。</div>
 </div>
 """
 
@@ -1148,15 +1233,10 @@ class Handler(BaseHTTPRequestHandler):
         # 一次性下载链接：令牌本身就是凭证，不需要登录
         if path.startswith("/d/"):
             token = path[len("/d/"):]
-            rec = _dl_tokens.pop(token, None)
-            if not rec:
+            name = consume_token(token)
+            if not name:
                 self.send_html(page("链接失效",
                                     '<div class="msg err">链接不存在、已使用或已过期。</div>'), 404)
-                return
-            name, exp = rec
-            if exp < time.time():
-                self.send_html(page("链接失效",
-                                    '<div class="msg err">链接已过期。</div>'), 410)
                 return
             if not CLIENT_NAME_RE.match(name):
                 self.send_html(page("错误", '<div class="msg err">名称不合法</div>'), 400)
@@ -1215,6 +1295,22 @@ class Handler(BaseHTTPRequestHandler):
             audit(cfg, self.client_ip(), "backup", "%d bytes" % len(data))
             self.send_bytes(data, "application/gzip",
                             "openvpn-panel-backup-%s.tar.gz" % time.strftime("%Y%m%d-%H%M%S"))
+            return
+
+        if path == "/download-all":
+            try:
+                data = make_clients_bundle(cfg)
+            except Exception as e:  # noqa: BLE001
+                self.send_html(page("错误", '<div class="msg err">打包失败: %s</div>'
+                                    % html.escape(str(e))), 500)
+                return
+            if len(data) < 200 and not list_clients(cfg):
+                self.send_html(page("没有客户端",
+                                    '<div class="msg warn">还没有客户端配置。</div>'), 404)
+                return
+            audit(cfg, self.client_ip(), "download-all", "%d bytes" % len(data))
+            self.send_bytes(data, "application/gzip",
+                            "openvpn-clients-%s.tar.gz" % time.strftime("%Y%m%d-%H%M%S"))
             return
 
         if path.startswith("/download/"):
@@ -1302,8 +1398,11 @@ class Handler(BaseHTTPRequestHandler):
             if not CLIENT_NAME_RE.match(name):
                 self.go("err", "名称不合法")
                 return
-            token = secrets.token_urlsafe(24)
-            _dl_tokens[token] = (name, time.time() + TOKEN_TTL)
+            try:
+                token = issue_token(name)
+            except OSError as e:  # noqa: BLE001
+                self.go("err", "无法写入令牌文件 %s: %s" % (TOKEN_FILE, e))
+                return
             audit(cfg, ip, "token-issue", name)
             self.send_html(token_page(name, token))
             return
@@ -1548,6 +1647,8 @@ USAGE = """OpenVPN 管理面板
   openvpn-panel.py --totp-reset       清除二次验证（手机丢失时救急）
   openvpn-panel.py --status           查看当前配置概览
   openvpn-panel.py --audit [N]        查看最近 N 条审计（默认 50）
+  openvpn-panel.py --token <客户端>   生成一次性下载链接（复制到本地 curl 即可下载）
+  openvpn-panel.py --bundle [路径]    打包全部客户端配置（默认 /root/*.tar.gz）
   openvpn-panel.py -h                 显示本帮助
 
 配置文件: %s（可用环境变量 PANEL_CONFIG 覆盖）
@@ -1618,6 +1719,62 @@ def cli_audit(n=50):
     return 0
 
 
+def cli_token(name):
+    """生成一次性下载链接，输出可直接在本地执行的 curl 命令"""
+    cfg = load_config()
+    if not CLIENT_NAME_RE.match(name):
+        print("❌ 名称不合法", file=sys.stderr)
+        return 1
+    fp = os.path.join(cfg["clients_dir"], name + ".ovpn")
+    if not os.path.isfile(fp):
+        names = ", ".join(c["name"] for c in list_clients(cfg)) or "（无）"
+        print("❌ 没有 %s.ovpn。现有客户端: %s" % (name, names), file=sys.stderr)
+        return 1
+
+    try:
+        token = issue_token(name)
+    except OSError as e:
+        print("❌ 无法写入令牌文件 %s: %s" % (TOKEN_FILE, e), file=sys.stderr)
+        print("   面板进程需要对 %s 所在目录有写权限；"
+              % os.path.dirname(TOKEN_FILE), file=sys.stderr)
+        print("   也可以改用打包下载: openvpn-panel.py --bundle", file=sys.stderr)
+        return 1
+    url = "%s/d/%s" % (guess_base_url(cfg), token)
+    size_kb = max(1, os.path.getsize(fp) // 1024)
+
+    print("✅ 已生成一次性下载链接（%d 分钟内有效，下载一次即失效）" % (TOKEN_TTL // 60))
+    print()
+    print("  " + url)
+    print()
+    print("在本地终端执行，即可下载到当前目录：")
+    print('  curl -OJ "%s"' % url)
+    print()
+    print("文件大小约 %d KB；也可以直接用浏览器打开上面的链接。" % size_kb)
+    if "服务器IP" in url:
+        print()
+        print("⚠ 未能自动识别公网 IP，请把地址里的 <服务器IP> 换成实际 IP。")
+    return 0
+
+
+def cli_bundle(path=""):
+    """把所有客户端配置打包到指定文件，方便 scp"""
+    cfg = load_config()
+    clients = list_clients(cfg)
+    if not clients:
+        print("❌ 还没有客户端配置", file=sys.stderr)
+        return 1
+    out = path or "/root/openvpn-clients-%s.tar.gz" % time.strftime("%Y%m%d-%H%M%S")
+    data = make_clients_bundle(cfg)
+    with open(out, "wb") as f:
+        f.write(data)
+    os.chmod(out, 0o600)
+    print("✅ 已打包 %d 个客户端配置 → %s（%d KB）" % (len(clients), out, len(data) // 1024))
+    print()
+    print("在本地终端执行，即可拉到当前目录：")
+    print("  scp root@%s:%s ." % (guess_base_url(cfg).split("//")[-1].split(":")[0], out))
+    return 0
+
+
 def main():
     global CFG
     args = sys.argv[1:]
@@ -1638,6 +1795,13 @@ def main():
     if args and args[0] == "--audit":
         n = int(args[1]) if len(args) > 1 and args[1].isdigit() else 50
         sys.exit(cli_audit(n))
+    if args and args[0] == "--token":
+        if len(args) < 2:
+            print("用法: openvpn-panel.py --token <客户端名>", file=sys.stderr)
+            sys.exit(2)
+        sys.exit(cli_token(args[1]))
+    if args and args[0] == "--bundle":
+        sys.exit(cli_bundle(args[1] if len(args) > 1 else ""))
 
     CFG = load_config()
 
