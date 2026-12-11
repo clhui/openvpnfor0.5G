@@ -1,0 +1,14 @@
+install-panel.sh
+  h_9568cc188b5fde 166-168,304-305
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "38a2766342866a6f1c7ba87d88e183534a044bac",
+  "prompts": {},
+  "humans": {
+    "h_9568cc188b5fde": {
+      "author": "chenlinhui7 <chenlinhui7@jd.com>"
+    }
+  }
+}
