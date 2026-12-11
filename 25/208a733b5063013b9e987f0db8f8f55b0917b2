@@ -1,0 +1,16 @@
+README.md
+  h_9568cc188b5fde 244,248-249,251
+openvpn-ce.sh
+  h_9568cc188b5fde 37-40,124-126,130,152,468-474,486-493,656-657,671-672
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "25208a733b5063013b9e987f0db8f8f55b0917b2",
+  "prompts": {},
+  "humans": {
+    "h_9568cc188b5fde": {
+      "author": "chenlinhui7 <chenlinhui7@jd.com>"
+    }
+  }
+}
