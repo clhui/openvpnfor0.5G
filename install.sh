@@ -19,6 +19,7 @@ DEFAULT_AS_VERSION="3.2.1"
 AS_HOME="/usr/local/openvpn_as"
 AS_ETC="${AS_HOME}/etc"
 LOG_FILE="/var/log/openvpn-as-deploy.log"
+BACKUP_DIR="${BACKUP_DIR:-/root}"
 
 SWAP_SIZE_MB=${SWAP_SIZE_MB:-1024}
 TARGET_AS_VERSION="$DEFAULT_AS_VERSION"
@@ -45,6 +46,7 @@ usage() {
 
 环境变量:
   SWAP_SIZE_MB  需要创建 swap 时的大小（MB），默认 1024
+  BACKUP_DIR    配置备份存放目录，默认 /root
 USAGE
 }
 
@@ -207,13 +209,37 @@ backup_existing_config() {
     return 0
   fi
 
-  local backup_file="/root/openvpn_as_backup_$(date +%Y%m%d_%H%M%S)_$$.tar.gz"
+  local backup_file="${BACKUP_DIR}/openvpn_as_backup_$(date +%Y%m%d_%H%M%S)_$$.tar.gz"
+
+  # 排除体积大且可再生的内容；配置(as.conf)、证书(certs)、用户库(db) 必须保留
+  local excludes=(
+    --exclude='etc/log'
+    --exclude='etc/logs'
+    --exclude='etc/tmp'
+    --exclude='etc/cache'
+  )
 
   log "正在备份现有配置与证书至 ${backup_file} ..."
-  if tar --warning=no-file-ignored -czf "$backup_file" -C "$AS_HOME" etc 2>/dev/null \
-     || tar -czf "$backup_file" -C "$AS_HOME" etc 2>/dev/null; then
+
+  local d
+  for d in log logs tmp cache; do
+    if [[ -d "${AS_ETC}/${d}" ]]; then
+      log "  已排除 ${AS_ETC}/${d}（$(du -sh "${AS_ETC}/${d}" 2>/dev/null | awk '{print $1}')）"
+    fi
+  done
+
+  if tar --warning=no-file-ignored "${excludes[@]}" -czf "$backup_file" -C "$AS_HOME" etc 2>/dev/null \
+     || tar "${excludes[@]}" -czf "$backup_file" -C "$AS_HOME" etc 2>/dev/null; then
     if [[ -s "$backup_file" ]]; then
+      local size_mb
+      size_mb=$(du -sm "$backup_file" 2>/dev/null | awk '{print $1}')
       log "备份完成: $(du -h "$backup_file" | awk '{print $1}')"
+
+      # 体积异常时给出占用排行，便于定位是哪些目录撑大的
+      if [[ "${size_mb:-0}" -gt 100 ]]; then
+        warn "备份体积 ${size_mb}MB 偏大，${AS_ETC} 下占用最大的目录:"
+        du -sh "${AS_ETC}"/* 2>/dev/null | sort -rh | head -5 | sed 's/^/    /'
+      fi
       return 0
     fi
   fi
