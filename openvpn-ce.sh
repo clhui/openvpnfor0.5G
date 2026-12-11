@@ -693,6 +693,11 @@ data-ciphers-fallback AES-256-GCM
 tls-version-min 1.2
 auth SHA256
 
+# 显式写死 mssfix。2.6 的默认值是 1492，遇到 PPPoE / 移动网络这类
+# 实际 MTU 更小的链路，小包（ping、握手）通、大包（TLS、图片）被丢，
+# 表现就是「能连上、网页一直转圈」。1450 是兼容性最好的保守值。
+mssfix 1450
+
 user nobody
 group ${vpn_group}
 persist-key
@@ -1548,6 +1553,16 @@ cmd_diag() {
   else
     _bad "tun0 不存在 —— 没有客户端连上来时这是正常的；有连接时说明服务没起好"
   fi
+  # 「能连上」要以服务端视角确认：客户端显示已连接，不等于连的是这台机器
+  local ncli
+  ncli=$(awk -F, '/^CLIENT_LIST/ {n++} END {print n+0}' "${LOG_DIR}/openvpn-status.log" 2>/dev/null)
+  if [[ "${ncli:-0}" -gt 0 ]]; then
+    _ok "服务端看到 ${ncli} 个客户端在线"
+  else
+    _bad "服务端看不到任何在线客户端"
+    _note "如果客户端显示「已连接」，那它连的多半是别的机器或旧配置 —— 两台都装过就会这样"
+    _note "确认是谁: bash $0 status"
+  fi
 
   log ""
   log "── 2. 转发（这一层断了就是「能连上但没网」）──"
@@ -1616,11 +1631,28 @@ cmd_diag() {
   fi
 
   log ""
+  log "── 4. 下发给客户端的内容 ──"
+  if grep -q '^push "redirect-gateway' "${SERVER_DIR}/server.conf" 2>/dev/null; then
+    _ok "下发了 redirect-gateway（客户端默认路由改走 VPN）"
+  else
+    _bad "没有 redirect-gateway —— 只有被 push 的网段走 VPN，其余仍走本地网络"
+    _note "foreign 模式本来就不下发；china-direct / all 缺这条说明配置不对"
+  fi
+  local nroute mss
+  nroute=$(grep -c '^push "route ' "${SERVER_DIR}/server.conf" 2>/dev/null || true)
+  _note "push 的路由条数: ${nroute:-0}（100% 约 7456 条，PUSH_REPLY 会被切成多段传）"
+  mss=$(awk '/^mssfix/ {print $2; exit}' "${SERVER_DIR}/server.conf" 2>/dev/null)
+  _note "mssfix: ${mss:-未设置（2.6 默认 1492；移动网络/PPPoE 可能偏大）}"
+
+  log ""
   log "── 结论 ──"
   if [[ $fail -eq 0 ]]; then
-    log "  ${ok} 项全通。若客户端仍没网，问题在客户端侧："
-    _note "Windows: ipconfig /all 看 DNS 与默认网关；关掉「使用远程网关」以外的本地代理/VPN"
-    _note "手机: 关掉省电模式与「私有 DNS」，私有 DNS 会绕过下发的 10.8.0.1"
+    log "  服务端 ${ok} 项全通。客户端还没网，就只剩客户端侧和 MTU 两种可能。"
+    _note "先在客户端（不是服务器）上测这三条："
+    _note "  ping 8.8.8.8        → 不通 = 包没出来；通 = 隧道和 NAT 都没问题"
+    _note "  nslookup baidu.com  → 失败 = DNS 没生效"
+    _note "  ping -M do -s 1400 8.8.8.8  → 小包通、大包不通 = MTU 太大"
+    _note "手机：关掉「私有 DNS / 加密 DNS」，它会绕过下发的 1.1.1.1"
   else
     log "  上面 ${fail} 项有问题，按提示修完再跑一次 diag。"
   fi
