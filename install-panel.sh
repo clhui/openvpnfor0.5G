@@ -1,0 +1,508 @@
+#!/usr/bin/env bash
+#
+# OpenVPN 管理面板 · 安装脚本
+# ---------------------------------------------------------------
+# 做四件事:
+#   1. 装 dnsmasq，并写成「只放行白名单、其余全部 0.0.0.0」的解析模式
+#   2. 部署 Web 面板（客户端配置下载 / 新建客户端 / 域名白名单管理）
+#   3. 把服务端下发给客户端的 DNS 改成 VPN 网关，让白名单真正生效
+#   4. 注册 systemd 服务、按需放行端口
+#
+# 用法:
+#   bash install-panel.sh                       # 全部默认
+#   bash install-panel.sh --port 8080 --password 'MyPass123'
+#   bash install-panel.sh --tls                 # 自签 HTTPS
+#   bash install-panel.sh --uninstall
+#
+# 说明:
+#   - 面板只依赖 Python3 标准库，不需要 pip / node
+#   - 未在 /usr/local/sbin 找到 openvpn-panel.py 时，会从 GitHub 下载，
+#     也可以用 --from 指定本地文件
+# ---------------------------------------------------------------
+
+set -euo pipefail
+
+PANEL_RAW_BASE=${PANEL_RAW_BASE:-https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main}
+
+PANEL_DIR="/etc/openvpn-panel"
+PANEL_CONF="${PANEL_DIR}/config.json"
+PANEL_WHITELIST="${PANEL_DIR}/whitelist.txt"
+PANEL_BIN="/usr/local/sbin/openvpn-panel.py"
+PANEL_UNIT="/etc/systemd/system/openvpn-panel.service"
+DNSMASQ_BASE="/etc/dnsmasq.d/00-openvpn-panel-base.conf"
+DNSMASQ_CONF="/etc/dnsmasq.d/openvpn-whitelist.conf"
+CE_BIN="/usr/local/sbin/openvpn-ce.sh"
+OVPN_SERVER_CONF="/etc/openvpn/server/server.conf"
+
+PANEL_PORT=8080
+PANEL_BIND="0.0.0.0"
+UPSTREAM_DNS="1.1.1.1"
+VPN_GATEWAY="10.8.0.1"
+CLIENT_DIR="/root/openvpn-clients"
+ADMIN_PASS=""
+LOCAL_SRC=""
+USE_TLS=false
+DO_FIREWALL=true
+DO_UNINSTALL=false
+
+# ---------------------------------------------------------------------------
+# 输出
+# ---------------------------------------------------------------------------
+log()  { printf '\033[32m[+]\033[0m %s\n' "$*"; }
+info() { printf '\033[36m[·]\033[0m %s\n' "$*"; }
+warn() { printf '\033[33m[!]\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[31m[✗]\033[0m %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+OpenVPN 管理面板 · 安装脚本
+
+用法:
+  bash install-panel.sh [选项]
+
+可用选项:
+  --port N          面板端口，默认 8080
+  --bind ADDR       监听地址，默认 0.0.0.0（只允许本机访问用 127.0.0.1）
+  --password PASS   面板登录密码，不填则随机生成
+  --upstream DNS    白名单域名使用的上游 DNS，默认 1.1.1.1
+  --gateway IP      VPN 内网网关，默认 10.8.0.1
+  --clients-dir DIR 客户端 .ovpn 存放目录，默认 /root/openvpn-clients
+  --from PATH       使用本地 openvpn-panel.py，不联网下载
+  --tls             用自签证书启用 HTTPS（浏览器会提示不安全）
+  --no-firewall     不改动防火墙
+  --uninstall       卸载面板（不动 VPN 服务和客户端配置）
+  -h, --help        显示本帮助
+
+示例:
+  bash install-panel.sh --port 8080 --password 'MyPass123'
+  bash install-panel.sh --tls --upstream 223.5.5.5
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# 参数
+# ---------------------------------------------------------------------------
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --port)        PANEL_PORT="${2:-}"; shift 2 ;;
+      --bind)        PANEL_BIND="${2:-}"; shift 2 ;;
+      --password)    ADMIN_PASS="${2:-}"; shift 2 ;;
+      --upstream)    UPSTREAM_DNS="${2:-}"; shift 2 ;;
+      --gateway)     VPN_GATEWAY="${2:-}"; shift 2 ;;
+      --clients-dir) CLIENT_DIR="${2:-}"; shift 2 ;;
+      --from)        LOCAL_SRC="${2:-}"; shift 2 ;;
+      --tls)         USE_TLS=true; shift ;;
+      --no-firewall) DO_FIREWALL=false; shift ;;
+      --uninstall)   DO_UNINSTALL=true; shift ;;
+      -h|--help)     usage; exit 0 ;;
+      *)             die "未知参数: $1（用 -h 查看帮助）" ;;
+    esac
+  done
+
+  [[ "$PANEL_PORT" =~ ^[0-9]+$ ]] && (( PANEL_PORT >= 1 && PANEL_PORT <= 65535 )) \
+    || die "端口不合法: $PANEL_PORT"
+  [[ "$VPN_GATEWAY" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || die "网关地址不合法: $VPN_GATEWAY"
+  [[ "$UPSTREAM_DNS" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || die "上游 DNS 不合法: $UPSTREAM_DNS"
+  if [[ -n "$ADMIN_PASS" ]] && (( ${#ADMIN_PASS} < 6 )); then
+    die "密码至少 6 位"
+  fi
+}
+
+require_root() {
+  [[ ${EUID:-$(id -u)} -eq 0 ]] || die "请用 root 运行（sudo bash $0）"
+}
+
+# ---------------------------------------------------------------------------
+# 依赖
+# ---------------------------------------------------------------------------
+PKG=""
+detect_pkg() {
+  for c in apt-get dnf yum zypper; do
+    if command -v "$c" >/dev/null 2>&1; then PKG="$c"; return 0; fi
+  done
+  die "未识别的包管理器（支持 apt / dnf / yum / zypper）"
+}
+
+pkg_install() {
+  case "$PKG" in
+    apt-get) DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+             DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >/dev/null ;;
+    dnf)     dnf install -y -q "$@" >/dev/null ;;
+    yum)     yum install -y -q "$@" >/dev/null ;;
+    zypper)  zypper --non-interactive install -y "$@" >/dev/null ;;
+    *)       die "不支持的包管理器: $PKG" ;;
+  esac
+}
+
+install_deps() {
+  local need=()
+  command -v python3 >/dev/null 2>&1 || need+=(python3)
+  command -v curl    >/dev/null 2>&1 || need+=(curl)
+  if [[ ${#need[@]} -gt 0 ]]; then
+    info "安装依赖: ${need[*]}"
+    pkg_install "${need[@]}"
+  fi
+  command -v python3 >/dev/null 2>&1 || die "python3 安装失败"
+
+  if ! command -v dnsmasq >/dev/null 2>&1; then
+    info "安装 dnsmasq"
+    pkg_install dnsmasq || die "dnsmasq 安装失败"
+  fi
+  command -v dnsmasq >/dev/null 2>&1 || die "dnsmasq 安装失败"
+}
+
+# ---------------------------------------------------------------------------
+# 面板本体
+# ---------------------------------------------------------------------------
+local_panel_src() {
+  local cand dir
+  if [[ -n "$LOCAL_SRC" ]]; then
+    [[ -f "$LOCAL_SRC" ]] || die "--from 指定的文件不存在: $LOCAL_SRC"
+    printf '%s\n' "$LOCAL_SRC"; return 0
+  fi
+  for cand in "$PWD/openvpn-panel.py" "/usr/local/sbin/openvpn-panel.py"; do
+    [[ -f "$cand" ]] && { printf '%s\n' "$cand"; return 0; }
+  done
+  dir=$(dirname "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null || echo .)
+  [[ -f "${dir}/openvpn-panel.py" ]] && { printf '%s\n' "${dir}/openvpn-panel.py"; return 0; }
+  return 1
+}
+
+install_panel_bin() {
+  local tmp src
+  tmp=$(mktemp /tmp/openvpn-panel.XXXXXX) || die "无法创建临时文件"
+
+  if src=$(local_panel_src); then
+    cp "$src" "$tmp"
+    log "使用本地面板文件: $src"
+  else
+    info "下载面板: ${PANEL_RAW_BASE}/openvpn-panel.py"
+    if ! curl -fsSL --retry 3 --connect-timeout 15 -o "$tmp" \
+          "${PANEL_RAW_BASE}/openvpn-panel.py"; then
+      rm -f "$tmp"
+      die "下载失败。可先下载 openvpn-panel.py 到当前目录，或用 --from 指定路径"
+    fi
+  fi
+
+  [[ -s "$tmp" ]] || { rm -f "$tmp"; die "面板文件为空，已中止"; }
+  head -n 1 "$tmp" | grep -q 'python' \
+    || { rm -f "$tmp"; die "文件不是 Python 脚本（可能被网关劫持），已中止"; }
+  python3 -m py_compile "$tmp" 2>/dev/null \
+    || { rm -f "$tmp"; die "面板脚本语法检查失败，已中止"; }
+
+  install -m 0755 "$tmp" "$PANEL_BIN"
+  rm -f "$tmp"
+  log "面板已安装到 $PANEL_BIN"
+}
+
+# ---------------------------------------------------------------------------
+# 配置
+# ---------------------------------------------------------------------------
+gen_password() {
+  python3 -c "import secrets,string;print(''.join(secrets.choice(string.ascii_letters+string.digits) for _ in range(12)))"
+}
+
+hash_password() {
+  python3 -c 'import hashlib,secrets,sys;s=secrets.token_hex(16);print("sha256$%s$%s"%(s,hashlib.sha256((s+sys.argv[1]).encode("utf-8")).hexdigest()))' "$1"
+}
+
+write_config() {
+  local hash="$1" cert="${2:-}" key="${3:-}"
+  install -d -m 0700 "$PANEL_DIR"
+  python3 - "$PANEL_CONF" "$hash" "$PANEL_PORT" "$PANEL_BIND" "$UPSTREAM_DNS" \
+            "$VPN_GATEWAY" "$CLIENT_DIR" "$cert" "$key" <<'PY'
+import json, os, sys
+
+(path, phash, port, bind, upstream, gw, clients, cert, key) = sys.argv[1:10]
+cfg = {
+    "password_hash": phash,
+    "port": int(port),
+    "bind": bind,
+    "clients_dir": clients,
+    "whitelist_file": "/etc/openvpn-panel/whitelist.txt",
+    "dnsmasq_conf": "/etc/dnsmasq.d/openvpn-whitelist.conf",
+    "upstream_dns": upstream,
+    "vpn_gateway": gw,
+    "apply_command": "systemctl reload-or-restart dnsmasq",
+    "ce_script": "/usr/local/sbin/openvpn-ce.sh",
+    "tls_cert": cert,
+    "tls_key": key,
+    "dns_mode": "split",
+    "cn_dns": "223.5.5.5",
+}
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, ensure_ascii=False, indent=2)
+os.chmod(tmp, 0o600)
+os.replace(tmp, path)
+PY
+  chmod 0600 "$PANEL_CONF"
+  log "配置已写入 $PANEL_CONF"
+}
+
+TLS_CERT=""
+TLS_KEY=""
+
+make_tls_cert() {
+  command -v openssl >/dev/null 2>&1 || { warn "缺少 openssl，跳过 --tls"; return 1; }
+  install -d -m 0700 "${PANEL_DIR}/tls"
+  if ! openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes \
+        -keyout "${PANEL_DIR}/tls/panel.key" -out "${PANEL_DIR}/tls/panel.crt" \
+        -subj "/CN=openvpn-panel" >/dev/null 2>&1; then
+    warn "生成自签证书失败，回退到 HTTP"
+    return 1
+  fi
+  chmod 0600 "${PANEL_DIR}/tls/panel.key"
+  TLS_CERT="${PANEL_DIR}/tls/panel.crt"
+  TLS_KEY="${PANEL_DIR}/tls/panel.key"
+  log "已生成自签证书: ${TLS_CERT}"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# dnsmasq
+# ---------------------------------------------------------------------------
+write_dnsmasq_base() {
+  install -d -m 0755 /etc/dnsmasq.d
+  cat > "$DNSMASQ_BASE" <<EOF
+# 由 install-panel.sh 生成
+# 只监听 VPN 内网网关，不与宿主机 / systemd-resolved 抢 53 端口
+port=53
+listen-address=${VPN_GATEWAY}
+bind-dynamic
+no-resolv
+no-hosts
+cache-size=2000
+EOF
+  log "dnsmasq 基础配置: $DNSMASQ_BASE"
+}
+
+check_dnsmasq_conf() {
+  local out
+  if ! out=$(dnsmasq --test 2>&1); then
+    warn "dnsmasq 配置检查未通过: $out"
+    return 1
+  fi
+  return 0
+}
+
+restart_dnsmasq() {
+  systemctl unmask dnsmasq >/dev/null 2>&1 || true
+  systemctl enable dnsmasq >/dev/null 2>&1 || true
+  if ! systemctl restart dnsmasq 2>/dev/null; then
+    warn "dnsmasq 启动失败，最近日志:"
+    journalctl -u dnsmasq -n 15 --no-pager 2>/dev/null | sed 's/^/    /' || true
+    return 1
+  fi
+  log "dnsmasq 已启动"
+}
+
+# ---------------------------------------------------------------------------
+# 让客户端 DNS 指向面板
+# ---------------------------------------------------------------------------
+patch_openvpn_dns() {
+  [[ -f "$OVPN_SERVER_CONF" ]] || {
+    warn "未找到 $OVPN_SERVER_CONF，跳过 DNS 下发（尚未部署社区版？）"
+    return 0
+  }
+
+  if grep -qE "^push \"dhcp-option DNS ${VPN_GATEWAY//./\\.}\"" "$OVPN_SERVER_CONF"; then
+    log "客户端 DNS 已指向 ${VPN_GATEWAY}，无需修改"
+    return 0
+  fi
+
+  cp -a "$OVPN_SERVER_CONF" "${OVPN_SERVER_CONF}.bak.$(date +%Y%m%d%H%M%S)"
+  # 删掉原来的 DNS 下发（1.1.1.1 / 8.8.8.8 会绕过白名单）
+  sed -i '/^push "dhcp-option DNS /d' "$OVPN_SERVER_CONF"
+  # 只下发一个 DNS，避免客户端用第二个 DNS 绕过管控
+  {
+    printf '\n# 由 install-panel.sh 追加：客户端 DNS 统一指向面板管理的 dnsmasq\n'
+    printf 'push "dhcp-option DNS %s"\n' "$VPN_GATEWAY"
+  } >> "$OVPN_SERVER_CONF"
+
+  log "已把客户端 DNS 改为 ${VPN_GATEWAY}"
+  if systemctl is-active --quiet openvpn@server 2>/dev/null; then
+    if systemctl restart openvpn@server 2>/dev/null; then
+      log "openvpn@server 已重启，新连接生效"
+    else
+      warn "openvpn@server 重启失败，请手工检查: journalctl -u openvpn@server -n 30"
+    fi
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# systemd
+# ---------------------------------------------------------------------------
+install_service() {
+  local py
+  py=$(command -v python3)
+  cat > "$PANEL_UNIT" <<EOF
+[Unit]
+Description=OpenVPN 管理面板
+Documentation=https://github.com/clhui/openvpnfor0.5G
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Environment=PANEL_CONFIG=${PANEL_CONF}
+ExecStart=${py} ${PANEL_BIN}
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable openvpn-panel >/dev/null 2>&1 || true
+  if systemctl restart openvpn-panel; then
+    log "面板服务已启动: systemctl status openvpn-panel"
+  else
+    warn "面板启动失败，最近日志:"
+    journalctl -u openvpn-panel -n 15 --no-pager 2>/dev/null | sed 's/^/    /' || true
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 防火墙
+# ---------------------------------------------------------------------------
+open_firewall_port() {
+  $DO_FIREWALL || { info "按要求跳过防火墙"; return 0; }
+
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    ufw allow "${PANEL_PORT}/tcp" >/dev/null 2>&1 || true
+    log "ufw 已放行 ${PANEL_PORT}/tcp"
+  elif command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    firewall-cmd --permanent --add-port="${PANEL_PORT}/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+    log "firewalld 已放行 ${PANEL_PORT}/tcp"
+  else
+    info "未检测到已启用的 ufw / firewalld，跳过放行"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 卸载
+# ---------------------------------------------------------------------------
+do_uninstall() {
+  log "停止并移除面板服务"
+  systemctl stop openvpn-panel 2>/dev/null || true
+  systemctl disable openvpn-panel 2>/dev/null || true
+  rm -f "$PANEL_UNIT"
+  systemctl daemon-reload 2>/dev/null || true
+
+  rm -f "$PANEL_BIN" "$DNSMASQ_BASE" "$DNSMASQ_CONF"
+  systemctl restart dnsmasq 2>/dev/null || true
+
+  if [[ -f "$OVPN_SERVER_CONF" ]]; then
+    sed -i '/^# 由 install-panel.sh 追加/d; /^push "dhcp-option DNS /d' "$OVPN_SERVER_CONF"
+    printf 'push "dhcp-option DNS 1.1.1.1"\npush "dhcp-option DNS 8.8.8.8"\n' >> "$OVPN_SERVER_CONF"
+    systemctl restart openvpn@server 2>/dev/null || true
+    log "已恢复客户端 DNS 为 1.1.1.1 / 8.8.8.8"
+  fi
+
+  rm -rf "$PANEL_DIR"
+  log "已卸载。VPN 服务与客户端配置均未改动。"
+}
+
+# ---------------------------------------------------------------------------
+# 汇总
+# ---------------------------------------------------------------------------
+public_ip() {
+  curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || printf '服务器IP'
+}
+
+print_summary() {
+  local host
+  if [[ "$PANEL_BIND" == "0.0.0.0" ]]; then host=$(public_ip); else host="$PANEL_BIND"; fi
+  local scheme="http"
+  $USE_TLS && scheme="https"
+
+  echo
+  echo "──────────────────────────────────────────────"
+  echo " 管理面板已就绪"
+  echo "──────────────────────────────────────────────"
+  printf '  地址    : %s://%s:%s\n' "$scheme" "$host" "$PANEL_PORT"
+  printf '  密码    : %s\n' "$ADMIN_PASS"
+  echo
+  echo "  ── 常用操作 ──"
+  echo "  查看状态    : sudo ${PANEL_BIN} --status"
+  echo "  重置密码    : sudo ${PANEL_BIN} --set-password '<新密码>'"
+  echo "  重载白名单  : sudo ${PANEL_BIN} --apply"
+  echo "  服务日志    : sudo journalctl -u openvpn-panel -f"
+  echo "  卸载面板    : sudo bash install-panel.sh --uninstall"
+  echo
+  echo "  ── 白名单说明 ──"
+  echo "  1. 面板里添加的域名会写进 ${DNSMASQ_CONF}"
+  echo "  2. 客户端 DNS 已被改为 ${VPN_GATEWAY}，只有白名单域名能解析"
+  echo "  3. 其余域名一律返回 0.0.0.0，即无法访问"
+  echo "  4. 白名单为空 = 全部阻断，记得先加几个域名再点「应用」"
+  echo
+  if [[ "$PANEL_BIND" == "0.0.0.0" ]] && ! $USE_TLS; then
+    echo "  ⚠ 面板走的是明文 HTTP，密码和 .ovpn（含客户端证书）在公网上裸传。"
+    echo "    建议重装时加 --tls，或把 --bind 改成 127.0.0.1 再用 SSH 隧道访问。"
+    echo
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+main() {
+  parse_args "$@"
+  require_root
+  detect_pkg
+
+  if $DO_UNINSTALL; then
+    do_uninstall
+    exit 0
+  fi
+
+  [[ -f "$OVPN_SERVER_CONF" ]] || warn "未检测到社区版服务端配置，面板可装，但白名单暂时不会生效"
+  [[ -f "$CE_BIN" ]] || warn "未找到 ${CE_BIN}，「新建客户端」按钮会不可用（可先部署 openvpn-ce.sh）"
+
+  install_deps
+  install_panel_bin
+
+  local hash cert key
+  if [[ -z "$ADMIN_PASS" ]]; then
+    ADMIN_PASS=$(gen_password)
+    info "已生成随机密码"
+  fi
+  hash=$(hash_password "$ADMIN_PASS")
+  [[ -n "$hash" ]] || die "生成密码哈希失败"
+
+  cert=""; key=""
+  if $USE_TLS; then
+    if make_tls_cert; then
+      cert="$TLS_CERT"; key="$TLS_KEY"
+    else
+      USE_TLS=false
+    fi
+  fi
+
+  write_config "$hash" "$cert" "$key"
+
+  [[ -f "$PANEL_WHITELIST" ]] || : > "$PANEL_WHITELIST"
+  chmod 0600 "$PANEL_WHITELIST"
+
+  write_dnsmasq_base
+  # 先生成一份「全阻断」的初始配置，保证装完即为管控状态
+  PANEL_CONFIG="$PANEL_CONF" python3 "$PANEL_BIN" --apply >/dev/null 2>&1 || true
+  check_dnsmasq_conf || warn "配置有告警，请检查 dnsmasq 日志"
+  restart_dnsmasq || warn "dnsmasq 未正常运行，白名单暂不生效"
+
+  patch_openvpn_dns
+  install_service
+  open_firewall_port
+  print_summary
+}
+
+main "$@"

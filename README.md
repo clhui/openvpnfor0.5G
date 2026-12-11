@@ -1,6 +1,15 @@
 # OpenVPN Access Server 一键安装脚本（低内存优化）
 
-本项目提供一个 Shell 脚本，用于在低内存（如 512MB）的 Linux 服务器上一键安装 **OpenVPN Access Server**（商业版）。脚本会预先处理 Swap 内存创建和防火墙关闭，然后调用官方安装程序完成安装。
+本项目提供一个 Shell 脚本，用于在低内存（如 512MB）的 Linux 服务器上一键安装 **OpenVPN Access Server**（商业版）。脚本会预先处理 Swap 内存创建，放行必要端口，然后调用官方安装程序完成安装。
+
+## 文件说明
+
+| 文件 | 用途 | 连接数 |
+|---|---|---|
+| `install.sh` | OpenVPN Access Server 一键安装（本文上半部分） | 免费版 2 个 |
+| `openvpn-ce.sh` | OpenVPN 社区版部署，支持国内外分流 | 无限制 |
+| `install-panel.sh` | 管理面板安装脚本（依赖社区版） | — |
+| `openvpn-panel.py` | 管理面板本体，由 `install-panel.sh` 下载/调用 | — |
 
 ## 特性
 
@@ -8,7 +17,7 @@
 - **官方版本**：安装 OpenVPN Access Server，提供友好的 Web 管理界面。
 - **免费授权**：包含 2 个免费的并发连接数，适合个人或小型团队使用。
 - **低内存优化**：自动创建并启用 Swap 交换分区，缓解低内存服务器的运行压力。
-- **防火墙自动处理**：自动检测并关闭 `ufw` 和 `firewalld`，避免连接问题。
+- **只放行必要端口**：检测到 `ufw`/`firewalld` 时只放行 943/443/1194，**不会关闭防火墙**。
 ## 安装
 
 > 需要 root 权限，命令前请加 `sudo`。
@@ -75,6 +84,7 @@ SWAP_SIZE_MB=2048 bash <(curl -fsSL https://raw.githubusercontent.com/clhui/open
 | `3.2.0` | 指定目标版本 |
 | `-y, --yes` | 跳过交互确认 |
 | `-f, --force` | 已是指定版本时也强制重装 |
+| `--firewall` | 未检测到防火墙时，主动启用 ufw 并放行必要端口 |
 | `-h, --help` | 查看帮助 |
 
 ## 环境变量
@@ -209,4 +219,69 @@ openvpn --config your_config.ovpn
 
 ## 安全警告
 
-本脚本为了最大程度地简化安装，会自动禁用 `ufw` 和 `firewalld`。这意味着服务器的防火墙将被关闭。在生产环境中，建议根据实际需求配置更精细的防火墙规则，而不是完全禁用。
+脚本**不会关闭** `ufw` 或 `firewalld`。检测到防火墙已启用时，只放行 943（Web UI）、443、1194（UDP）三个端口；没有防火墙时也不会主动开启。如果希望脚本代为启用 ufw，加 `--firewall` 参数。
+
+> 早期版本曾直接执行 `ufw disable` 让服务器完全裸奔，该行为已移除。
+
+---
+
+## 社区版（无连接数限制）
+
+Access Server 免费版只有 2 个并发连接。需要更多连接数就用社区版，走 easy-rsa 证书认证，autologin 无需账号密码。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/openvpn-ce.sh -o openvpn-ce.sh
+sudo bash openvpn-ce.sh install --split china-direct --clients phone,laptop
+```
+
+### 分流模式
+
+`--split` 决定客户端哪些流量走 VPN。国内网站打不开的问题就出在这一步：全局代理会让国内站点绕一圈美国再回来。
+
+| 模式 | 行为 | 生成的 .ovpn |
+|---|---|---|
+| `all` | 全局代理，所有流量走 VPN | 约 5 KB |
+| `china-direct`（默认） | 全部走 VPN，但中国大陆 IP 段直连 | 约 328 KB（7456 条路由） |
+| `foreign` | 只把内置的国外网段送进 VPN，其余全部直连 | 约 8 KB（93 条路由） |
+
+- `china-direct` 的国内段清单部署时从 GitHub 拉取，缓存在 `/etc/openvpn/ce-cn-cidrs.txt`，拉取失败会自动回退全局代理并告警。
+- `foreign` 内置 Google/YouTube、Cloudflare（OpenAI、Claude）、GitHub、Telegram、X、Meta、Wikipedia、Netflix、AWS、Fastly、Discord 等网段，可按需增删。
+- 改了模式必须重新下载 `.ovpn`，分流规则写在客户端配置里。
+
+### 子命令
+
+| 命令 | 说明 |
+|---|---|
+| `install` | 部署服务端 |
+| `add-client <名称>` | 新增客户端（同名会重新导出配置） |
+| `list` | 列出客户端及吊销状态 |
+| `revoke <名称>` | 吊销客户端 |
+| `status` | 查看服务状态与当前连接 |
+
+## 管理面板
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install-panel.sh -o install-panel.sh
+sudo bash install-panel.sh --port 8080 --password '你的密码'
+```
+
+功能：
+
+- **客户端配置下载**：列出所有 `.ovpn`，点一下就下载
+- **新建客户端**：填个名字，后台签发证书
+- **DNS 策略**：分流（不阻断）／白名单管控（只放行列表内域名，其余返回 0.0.0.0）
+- **代理范围**：按域名或 IP/CIDR 指定「走 VPN」还是「直连」，保存后自动重新生成全部 `.ovpn`
+
+> OpenVPN 只能按 IP 分流，域名在保存时会解析成当前 IP 写入配置。CDN 站点 IP 会变，面板上点「重新解析」刷新即可。
+
+安装脚本会把客户端 DNS 指向 VPN 网关，并生成 systemd 服务：
+
+```bash
+systemctl status openvpn-panel
+openvpn-panel.py --status              # 查看当前策略与规则
+openvpn-panel.py --set-password '新密码'  # 重置面板密码
+openvpn-panel.py --apply               # 重新生成 dnsmasq 配置
+sudo bash install-panel.sh --uninstall # 卸载面板（不动 VPN）
+```
+
+> ⚠️ 面板默认是明文 HTTP，登录密码和含客户端证书的 `.ovpn` 会在公网裸传。加 `--tls` 启用自签 HTTPS，或用 `--bind 127.0.0.1` 配合 SSH 隧道访问。
