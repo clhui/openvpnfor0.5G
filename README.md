@@ -470,27 +470,48 @@ python3 scripts/build_full_profile.py shared.ovpn shared-100.ovpn
 OpenVPN 会当主机名去解析然后静默丢弃）。服务端推送的路由会被忽略，弱网下握手只发 1 条
 `PUSH_REPLY`，不会卡在 331 条控制消息上。
 
-**手机端有 256KB 硬限制**。OpenVPN Connect（iOS / Android）对单个配置文件大小封顶 256KB，
-330KB 会直接报 `The file size exceeds the limit of 256 KB`，导入都进不去。所以给手机用的版本
-要按体积预算裁一下：
+**手机装不进去，这是客户端的硬限制。** OpenVPN Connect（iOS / Android，基于 ovpn3 核心）对
+profile 有两道检查：
+
+- 文件字节数 ≤ 256KB，超了报 `The file size exceeds the limit of 256 KB`；
+- **解析后**的 profile 体积 ≤ 256KB，而且每个选项额外记 64 字节、每个参数再记 16 字节
+  （`ProfileParseLimits::MAX_PROFILE_SIZE = 262144`、`OPT_OVERHEAD = 64`、`TERM_OVERHEAD = 16`）。
+  一条 `route 1.0.1.0 255.255.255.0 net_gateway` 因此要记 **148 字节**。
+
+7456 条 × 148 ≈ **1.1MB**，是上限的四倍。所以哪怕把文件压到 239KB、过了第一道文件检查，
+解析时仍然报 `ERR_INVALID_CONFIG: option_error: profile is too large`——文件小了不代表
+profile 小了，这两件事在 ovpn3 里分开算。
+
+按这个计费规则，手机上能塞下的路由上限是 **1712 条（覆盖 98.56%）**，比服务端推送的
+`/20`（1979 条 / 98.87%）**还少**。所以手机端最优解就是 2.8KB 的标准版，路由交给服务端 push：
+`MAX_PUSH_SIZE` 是 768KB，不受 profile 限制，`/20` 只有 95 条 PUSH_REPLY，弱网也扛得住。
+
+`--max-kb` 只在「完全不想依赖 push」时才有意义（例如弱网下 push 反复超时），代价是精度反而略低：
+
+| 计费预算 | 条数 | 文件大小 | 覆盖原始清单地址 |
+|---|---|---|---|
+| 256KB | 1712 | 75KB | 98.56% |
+| 250KB | 1671 | 73KB | 98.51% |
+| 240KB | 1604 | 70KB | 98.44% |
+| 220KB | 1470 | 64KB | 98.22% |
 
 ```bash
-python3 scripts/build_full_profile.py shared.ovpn shared-phone.ovpn --max-kb=240
+python3 scripts/build_full_profile.py shared.ovpn shared-phone.ovpn --max-kb=250
 ```
 
-实测产物 **239KB / 5475 条 / 覆盖 99.928%**，能正常导入并连接。裁剪是按前缀从粗到细保留的，
-丢掉的是零碎的 `/24`（这些地址改走 VPN，慢一点但通），不是随机砍。各精度的取舍：
+各前缀精度的对照（前四行都能塞进手机，后两行只适合桌面）：
 
-| 保留前缀 | 条数 | 路由体积 | 覆盖原始清单地址 |
-|---|---|---|---|
-| `≤/16` | 828 | 33KB | 95.175% |
-| `≤/20` | 1979 | 84KB | 98.870% |
-| `≤/22` | 4489 | 193KB | 99.797% |
-| `≤/23` | 5302 | 229KB | 99.915% |
-| `≤/24` | 6425 | 278KB | 99.996%（超限） |
-| 全部 | 7456 | 327KB | 100%（超限） |
+| 保留前缀 | 条数 | 路由文本 | 解析计费 | 覆盖地址 |
+|---|---|---|---|---|
+| `≤/16` | 828 | 33KB | 122KB | 95.175% |
+| `≤/18` | 1195 | 49KB | 176KB | 97.586% |
+| `≤/20` | 1979 | 84KB | 292KB | 98.870%（超限，只能靠 push） |
+| `≤/22` | 4489 | 193KB | 663KB | 99.797%（超限） |
+| `≤/24` | 6425 | 278KB | 950KB | 99.996%（超限） |
+| 全部 | 7456 | 327KB | 1.1MB | 100%（超限） |
 
-桌面端（Tunnelblick / OpenVPN GUI / NetworkManager）没有这个限制，可以直接用 330KB 的全量版。
+桌面端要看用的是哪个客户端：**OpenVPN GUI / Tunnelblick / NetworkManager 是 C 实现，没有这道
+限制**，330KB 全量版可以直接用；**OpenVPN Connect 桌面版基于同一套 ovpn3，同样装不进 330KB**。
 
 ## 管理面板
 
