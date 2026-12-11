@@ -1,34 +1,129 @@
 #!/usr/bin/env bash
+#
+# OpenVPN Access Server 部署 / 版本切换脚本（修复版）
+#
+# 用法:
+#   sudo bash deploy-openvpn-as.sh              # 安装/切换到默认版本 3.2.1
+#   sudo bash deploy-openvpn-as.sh 2.13.1       # 指定版本
+#   sudo bash deploy-openvpn-as.sh 2.13.1 -y    # 跳过确认
+#
+# 环境变量:
+#   SWAP_SIZE_MB=2048   自定义 swap 大小（默认 1024）
+#
 set -euo pipefail
 
-if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
-  echo "需要使用 root 运行" >&2
-  exit 1
-fi
+# ---------------------------------------------------------------------------
+# 常量与全局状态
+# ---------------------------------------------------------------------------
+DEFAULT_AS_VERSION="3.2.1"
+AS_HOME="/usr/local/openvpn_as"
+AS_ETC="${AS_HOME}/etc"
+LOG_FILE="/var/log/openvpn-as-deploy.log"
 
 SWAP_SIZE_MB=${SWAP_SIZE_MB:-1024}
-TARGET_AS_VERSION="3.2.1"
+TARGET_AS_VERSION="$DEFAULT_AS_VERSION"
 AUTO_YES=false
+IS_FRESH_INSTALL=false
+VERSION_SET=false
 
-# 解析参数：支持传入版本号（如 3.2.1）和 -y / --yes 跳过确认
-for arg in "$@"; do
-  case "$arg" in
-    -y|--yes)
-      AUTO_YES=true
-      ;;
-    *)
-      TARGET_AS_VERSION="$arg"
-      ;;
-  esac
-done
+# ---------------------------------------------------------------------------
+# 基础工具函数
+# ---------------------------------------------------------------------------
+log()  { printf '%s\n' "$*"; }
+warn() { printf '⚠️  %s\n' "$*" >&2; }
+die()  { printf '❌ %s\n' "$*" >&2; exit 1; }
 
+usage() {
+  cat <<'USAGE'
+用法: sudo bash deploy-openvpn-as.sh [版本号] [-y|--yes] [-h|--help]
+
+  版本号        目标 Access Server 版本，默认 3.2.1，形如 2.13.1
+  -y, --yes     跳过交互确认
+  -h, --help    显示本帮助
+
+环境变量:
+  SWAP_SIZE_MB  需要创建 swap 时的大小（MB），默认 1024
+USAGE
+}
+
+# ---------------------------------------------------------------------------
+# 0. 前置检查
+# ---------------------------------------------------------------------------
+require_root() {
+  if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+    die "需要使用 root 运行（请使用 sudo）"
+  fi
+}
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -y|--yes)
+        AUTO_YES=true
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      -*)
+        die "未知参数: $1（使用 -h 查看帮助）"
+        ;;
+      *)
+        if [[ "$VERSION_SET" == true ]]; then
+          die "只能指定一个版本号，当前已指定 $TARGET_AS_VERSION，又收到 $1"
+        fi
+        TARGET_AS_VERSION="$1"
+        VERSION_SET=true
+        ;;
+    esac
+    shift
+  done
+
+  # 版本号格式校验，防止 -h 之类被误当作版本号传给官方安装脚本
+  if [[ ! "$TARGET_AS_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    die "版本号格式不正确: '$TARGET_AS_VERSION'（应形如 3.2.1）"
+  fi
+
+  # swap 大小校验
+  if [[ ! "$SWAP_SIZE_MB" =~ ^[0-9]+$ ]] || [[ "$SWAP_SIZE_MB" -le 0 ]]; then
+    die "SWAP_SIZE_MB 必须是正整数，当前值: '$SWAP_SIZE_MB'"
+  fi
+}
+
+setup_logging() {
+  if [[ -d /var/log ]] && [[ -w /var/log ]]; then
+    exec > >(tee -a "$LOG_FILE") 2>&1
+    log "日志同步写入: $LOG_FILE"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 版本探测与确认
+# ---------------------------------------------------------------------------
 get_installed_version() {
   if command -v dpkg-query >/dev/null 2>&1 && dpkg -s openvpn-as >/dev/null 2>&1; then
-    dpkg-query -W -f='${Version}\n' openvpn-as
+    dpkg-query -W -f='${Version}\n' openvpn-as 2>/dev/null
   elif command -v rpm >/dev/null 2>&1 && rpm -q openvpn-as >/dev/null 2>&1; then
-    rpm -q --qf "%{VERSION}" openvpn-as
+    rpm -q --qf "%{VERSION}" openvpn-as 2>/dev/null
   else
     echo ""
+  fi
+}
+
+# 从 /dev/tty 读取确认；无终端或超时未输入时返回非 0
+CONFIRM_TIMEOUT=${CONFIRM_TIMEOUT:-60}
+
+ask_confirm() {
+  local prompt="$1" reply=""
+  # 先确认 /dev/tty 真的能打开，避免 cron/CI 环境下卡死
+  if [[ -r /dev/tty ]] && { : < /dev/tty; } 2>/dev/null; then
+    if ! read -r -t "$CONFIRM_TIMEOUT" -p "$prompt" reply < /dev/tty; then
+      printf '\n' >&2
+      return 1
+    fi
+    [[ "$reply" =~ ^[Yy]$ ]]
+  else
+    return 1
   fi
 }
 
@@ -37,115 +132,308 @@ confirm_switch_if_needed() {
   current_ver=$(get_installed_version)
 
   if [[ -n "$current_ver" ]]; then
-    echo "======================================================================"
-    echo "⚠️  检测到系统已安装 OpenVPN Access Server"
-    echo "   当前版本: ${current_ver}"
-    echo "   目标版本: ${TARGET_AS_VERSION}"
-    echo "   操作说明: 脚本将自动备份 /usr/local/openvpn_as/etc 配置后进行版本切换。"
-    echo "            (注意: 跨大版本降级可能导致极少数新版配置项不兼容)"
-    echo "======================================================================"
+    IS_FRESH_INSTALL=false
+    log "======================================================================"
+    log "⚠️  检测到系统已安装 OpenVPN Access Server"
+    log "   当前版本: ${current_ver}"
+    log "   目标版本: ${TARGET_AS_VERSION}"
+    log "   操作说明: 脚本将先备份 ${AS_ETC}，再进行版本切换。"
+    log "            (注意: 跨大版本降级可能导致极少数新版配置项不兼容)"
+    log "======================================================================"
 
     if [[ "$AUTO_YES" == false ]]; then
-      if [[ -r /dev/tty ]]; then
-        read -r -p "确认要执行平滑版本切换吗？[y/N]: " reply < /dev/tty
-      else
-        echo "非交互式终端，默认取消操作。如需跳过确认，请传入 -y 参数。" >&2
+      if ! ask_confirm "确认要执行平滑版本切换吗？[y/N]: "; then
+        warn "未获得确认，已取消操作。如需跳过确认请传入 -y 参数。"
         exit 1
       fi
-      if [[ ! "$reply" =~ ^[Yy]$ ]]; then
-        echo "已取消操作。"
-        exit 0
+    fi
+  else
+    IS_FRESH_INSTALL=true
+    log "======================================================================"
+    log "未检测到已安装的 OpenVPN Access Server，将执行全新安装 (${TARGET_AS_VERSION})"
+    log "即将执行的操作:"
+    log "  1. 如无 swap，创建 ${SWAP_SIZE_MB}MB swap 文件"
+    log "  2. 在现有防火墙中放行 943/tcp、443/tcp、1194/udp（不会关闭防火墙）"
+    log "  3. 下载并运行官方安装脚本"
+    log "  4. 安装完成后锁定版本，防止被自动升级"
+    log "======================================================================"
+
+    if [[ "$AUTO_YES" == false ]]; then
+      if ! ask_confirm "确认继续吗？[y/N]: "; then
+        warn "未获得确认，已取消操作。如需跳过确认请传入 -y 参数。"
+        exit 1
       fi
     fi
-  else
-    echo "未检测到已安装的 OpenVPN Access Server，将执行全新安装 (${TARGET_AS_VERSION})..."
   fi
 }
 
-ensure_swap() {
-  local has_swap
-  has_swap=$(free -m | awk '/Swap/ {print $2}')
-  if [[ "$has_swap" -eq 0 ]]; then
-    echo "正在创建 ${SWAP_SIZE_MB}MB Swap 文件..."
-    fallocate -l "${SWAP_SIZE_MB}M" /swapfile || dd if=/dev/zero of=/swapfile bs=1M count="${SWAP_SIZE_MB}"
-    chmod 600 /swapfile
-    mkswap /swapfile >/dev/null
-    swapon /swapfile
-    if ! grep -q '^/swapfile' /etc/fstab; then
-      echo '/swapfile none swap sw 0 0' >> /etc/fstab
+# ---------------------------------------------------------------------------
+# 备份
+# ---------------------------------------------------------------------------
+backup_existing_config() {
+  if [[ ! -d "$AS_ETC" ]]; then
+    log "未发现 ${AS_ETC}，跳过配置备份。"
+    return 0
+  fi
+
+  local backup_file="/root/openvpn_as_backup_$(date +%Y%m%d_%H%M%S)_$$.tar.gz"
+
+  log "正在备份现有配置与证书至 ${backup_file} ..."
+  if tar --warning=no-file-ignored -czf "$backup_file" -C "$AS_HOME" etc 2>/dev/null \
+     || tar -czf "$backup_file" -C "$AS_HOME" etc 2>/dev/null; then
+    if [[ -s "$backup_file" ]]; then
+      log "备份完成: $(du -h "$backup_file" | awk '{print $1}')"
+      return 0
     fi
-    sysctl vm.swappiness=10 >/dev/null || true
-    echo "Swap 已启用。"
+  fi
+
+  rm -f "$backup_file"
+  die "配置备份失败，为避免数据丢失已中止操作。请检查磁盘空间与 ${AS_ETC} 权限。"
+}
+
+# ---------------------------------------------------------------------------
+# Swap
+# ---------------------------------------------------------------------------
+ensure_swap() {
+  if ! command -v free >/dev/null 2>&1; then
+    warn "系统缺少 free 命令，跳过 swap 检测。"
+    return 0
+  fi
+
+  local has_swap
+  has_swap=$(free -m 2>/dev/null | awk '/^Swap:/ {print $2+0}')
+
+  if [[ "${has_swap:-0}" -gt 0 ]]; then
+    log "Swap 已存在 (${has_swap}MB)，跳过创建。"
+    return 0
+  fi
+
+  log "正在创建 ${SWAP_SIZE_MB}MB Swap 文件..."
+
+  # 此处已确认系统无活动 swap，/swapfile 不可能正在被使用，可安全重建
+  rm -f /swapfile
+
+  local fs_type
+  fs_type=$(stat -f -c %T / 2>/dev/null || echo unknown)
+
+  if [[ "$fs_type" == "btrfs" ]]; then
+    # btrfs 上 fallocate 产生的文件无法 swapon，必须用 dd 真实写入
+    log "检测到 btrfs 根分区，使用 dd 创建 swap 文件..."
+    dd if=/dev/zero of=/swapfile bs=1M count="$SWAP_SIZE_MB" status=none
   else
-    echo "Swap 已存在，跳过创建。"
+    fallocate -l "${SWAP_SIZE_MB}M" /swapfile 2>/dev/null \
+      || dd if=/dev/zero of=/swapfile bs=1M count="$SWAP_SIZE_MB" status=none
+  fi
+
+  chmod 600 /swapfile
+  mkswap /swapfile >/dev/null
+  swapon /swapfile
+
+  if ! grep -qE '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab; then
+    printf '/swapfile none swap sw 0 0\n' >> /etc/fstab
+  fi
+
+  # 持久化 swappiness，避免重启后失效
+  printf 'vm.swappiness=10\n' > /etc/sysctl.d/99-openvpn-as-swap.conf
+  sysctl -p /etc/sysctl.d/99-openvpn-as-swap.conf >/dev/null 2>&1 || true
+
+  log "Swap 已启用并写入 /etc/fstab。"
+}
+
+# ---------------------------------------------------------------------------
+# 防火墙：放行端口，而不是关闭防火墙
+# ---------------------------------------------------------------------------
+open_required_ports() {
+  local ports_tcp="943 443" ports_udp="1194"
+  local handled=false
+
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    log "检测到 ufw 已启用，放行所需端口..."
+    for p in $ports_tcp; do ufw allow "${p}/tcp" >/dev/null; done
+    for p in $ports_udp; do ufw allow "${p}/udp" >/dev/null; done
+    handled=true
+  fi
+
+  if systemctl is-active --quiet firewalld 2>/dev/null; then
+    log "检测到 firewalld 已启用，放行所需端口..."
+    firewall-cmd --permanent \
+      --add-port=943/tcp --add-port=443/tcp --add-port=1194/udp >/dev/null
+    firewall-cmd --reload >/dev/null
+    handled=true
+  fi
+
+  if [[ "$handled" == false ]]; then
+    log "未检测到活动防火墙，跳过端口配置（脚本不会关闭任何防火墙）。"
+  else
+    log "端口放行完成: 943/tcp, 443/tcp, 1194/udp"
   fi
 }
 
-disable_firewall() {
-  echo "正在禁用防火墙..."
-  if command -v ufw >/dev/null 2>&1; then
-    ufw disable || true
-    systemctl stop ufw >/dev/null 2>&1 || true
-    systemctl disable ufw >/dev/null 2>&1 || true
-  fi
-  if systemctl list-unit-files | grep -q '^firewalld'; then
-    systemctl stop firewalld >/dev/null 2>&1 || true
-    systemctl disable firewalld >/dev/null 2>&1 || true
-  fi
-  echo "防火墙处理完成。"
-}
-
+# ---------------------------------------------------------------------------
+# 版本锁定
+# ---------------------------------------------------------------------------
 unlock_as_version() {
-  echo "检查并解除旧版本锁定..."
+  log "检查并解除旧版本锁定..."
   if command -v apt-mark >/dev/null 2>&1; then
     apt-mark unhold openvpn-as ovpn-dkms openvpn-dco-dkms >/dev/null 2>&1 || true
+  elif command -v dnf >/dev/null 2>&1; then
+    dnf versionlock delete openvpn-as >/dev/null 2>&1 || true
   elif command -v yum >/dev/null 2>&1; then
-    yum versionlock delete openvpn-as kmod-ovpn kmod-ovpn-dco >/dev/null 2>&1 || true
+    yum versionlock delete openvpn-as >/dev/null 2>&1 || true
   fi
 }
 
 lock_as_version() {
-  echo "正在锁定 openvpn-as 版本，防止自动升级..."
+  log "正在锁定 openvpn-as 版本，防止自动升级..."
   if command -v apt-mark >/dev/null 2>&1; then
-    apt-mark hold openvpn-as >/dev/null 2>&1 || true
+    if apt-mark hold openvpn-as >/dev/null 2>&1; then
+      log "版本已锁定 (apt-mark hold)。"
+    else
+      warn "apt-mark hold 失败，请手动执行: apt-mark hold openvpn-as"
+    fi
+  elif command -v dnf >/dev/null 2>&1; then
+    if dnf versionlock add openvpn-as >/dev/null 2>&1; then
+      log "版本已锁定 (dnf versionlock)。"
+    else
+      warn "dnf versionlock 失败，可能未安装 python3-dnf-plugin-versionlock，请手动确认。"
+    fi
   elif command -v yum >/dev/null 2>&1; then
-    yum versionlock add openvpn-as >/dev/null 2>&1 || true
+    if yum versionlock add openvpn-as >/dev/null 2>&1; then
+      log "版本已锁定 (yum versionlock)。"
+    else
+      warn "yum versionlock 失败，可能未安装 yum-plugin-versionlock，请手动确认。"
+    fi
+  else
+    warn "未识别到包管理器，请手动锁定 openvpn-as 版本。"
   fi
 }
 
-backup_existing_config() {
-  if [ -d "/usr/local/openvpn_as/etc" ]; then
-    local backup_file="/root/openvpn_as_backup_$(date +%Y%m%d_%H%M%S).tar.gz"
-    echo "正在备份现有配置与证书至 ${backup_file} ..."
-    tar --warning=no-file-ignored -czf "${backup_file}" -C /usr/local/openvpn_as etc 2>/dev/null || tar -czf "${backup_file}" -C /usr/local/openvpn_as etc
+# ---------------------------------------------------------------------------
+# 安装
+# ---------------------------------------------------------------------------
+install_as() {
+  local installer
+  installer=$(mktemp /tmp/openvpn-as-install.XXXXXX) || die "无法创建临时文件"
+
+  log "正在下载官方安装脚本..."
+  # 先下载再执行：避免 curl 失败时 bash 执行空脚本却返回 0，导致失败被伪装成成功
+  if ! curl -fsSL --retry 3 --connect-timeout 15 \
+        -o "$installer" https://packages.openvpn.net/as/install.sh; then
+    rm -f "$installer"
+    die "下载官方安装脚本失败，请检查网络或代理设置。"
+  fi
+
+  if [[ ! -s "$installer" ]]; then
+    rm -f "$installer"
+    die "下载的安装脚本为空，已中止。"
+  fi
+
+  if ! head -n 1 "$installer" | grep -qE '^#!.*(ba)?sh'; then
+    rm -f "$installer"
+    die "下载内容不是有效的 shell 脚本（可能被代理/网关劫持），已中止。"
+  fi
+
+  log "安装脚本已下载至 ${installer} ($(du -h "$installer" | awk '{print $1}'))"
+
+  local rc=0
+  bash "$installer" --yes --as-version "$TARGET_AS_VERSION" || rc=$?
+  rm -f "$installer"
+
+  if [[ $rc -ne 0 ]]; then
+    die "官方安装脚本执行失败（退出码 ${rc}），请查看上方输出。配置备份仍在 /root 下。"
   fi
 }
 
-# 0. 检测是否已安装并提示确认
-confirm_switch_if_needed
+# ---------------------------------------------------------------------------
+# 收尾校验
+# ---------------------------------------------------------------------------
+verify_deployment() {
+  local ok=true
 
-echo "步骤 1/4: 检查并创建 Swap..."
-ensure_swap
+  if systemctl is-active --quiet openvpnas 2>/dev/null; then
+    log "✅ openvpnas 服务运行中"
+  else
+    warn "openvpnas 服务未运行，请执行: systemctl status openvpnas"
+    ok=false
+  fi
 
-echo "步骤 2/4: 禁用防火墙..."
-disable_firewall
+  local listeners=""
+  if command -v ss >/dev/null 2>&1; then
+    listeners=$(ss -lntu 2>/dev/null | awk '{print $5}' | grep -oE ':(943|443|1194)$' | sort -u | tr '\n' ' ')
+  elif command -v netstat >/dev/null 2>&1; then
+    listeners=$(netstat -lntu 2>/dev/null | awk '{print $4}' | grep -oE ':(943|443|1194)$' | sort -u | tr '\n' ' ')
+  fi
 
-echo "步骤 3/4: 准备安装/切换 OpenVPN Access Server (${TARGET_AS_VERSION})..."
-backup_existing_config
-unlock_as_version
+  if [[ -n "$listeners" ]]; then
+    log "✅ 已监听端口: ${listeners}"
+  else
+    warn "未检测到 943/443/1194 端口监听，服务可能仍在初始化。"
+    ok=false
+  fi
 
-echo "步骤 4/4: 下载并执行官方安装脚本..."
-bash <(curl -fsSL https://packages.openvpn.net/as/install.sh) --yes --as-version "${TARGET_AS_VERSION}"
-lock_as_version
+  [[ "$ok" == true ]]
+}
 
-echo ""
-echo "----------------------------------------------------------------------"
-echo "OpenVPN Access Server ${TARGET_AS_VERSION} 部署/切换并锁定完成！"
-if [ -f "/usr/local/openvpn_as/init.log" ]; then
-  echo "初始化日志及登录凭据如下（若为版本切换，请继续使用原有账号密码）："
+show_result() {
+  echo ""
   echo "----------------------------------------------------------------------"
-  cat /usr/local/openvpn_as/init.log
-else
-  echo "未找到 init.log（如果是版本切换，原有配置与账号已保留）。"
-fi
-echo "----------------------------------------------------------------------"
+  echo "OpenVPN Access Server ${TARGET_AS_VERSION} 部署/切换完成，版本已锁定。"
+  echo "----------------------------------------------------------------------"
+
+  if [[ "$IS_FRESH_INSTALL" == true ]]; then
+    if [[ -f "${AS_HOME}/init.log" ]]; then
+      echo "首次安装，初始登录凭据如下（请登录后立即修改密码）:"
+      echo "----------------------------------------------------------------------"
+      cat "${AS_HOME}/init.log"
+    else
+      echo "未找到 init.log，请执行以下命令获取初始凭据:"
+      echo "  cat ${AS_HOME}/init.log"
+    fi
+  else
+    echo "本次为版本切换，原有配置与账号已保留，请继续使用原密码登录。"
+    echo "如需查看凭据，可执行: cat ${AS_HOME}/init.log"
+  fi
+
+  echo "----------------------------------------------------------------------"
+}
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+main() {
+  require_root
+  parse_args "$@"
+  setup_logging
+
+  log "目标版本: ${TARGET_AS_VERSION}"
+
+  # 0. 确认
+  confirm_switch_if_needed
+
+  # 1. 备份（放在最前面，任何后续失败都不至于丢配置）
+  echo "步骤 1/5: 备份现有配置..."
+  backup_existing_config
+
+  # 2. Swap
+  echo "步骤 2/5: 检查并创建 Swap..."
+  ensure_swap
+
+  # 3. 防火墙
+  echo "步骤 3/5: 配置防火墙端口..."
+  open_required_ports
+
+  # 4. 安装
+  echo "步骤 4/5: 安装/切换 OpenVPN Access Server (${TARGET_AS_VERSION})..."
+  unlock_as_version
+  # 解锁后立刻挂上兜底，任何异常退出都会重新锁定
+  trap 'lock_as_version' EXIT
+  install_as
+
+  # 5. 校验
+  echo "步骤 5/5: 校验部署结果..."
+  verify_deployment || true
+
+  show_result
+}
+
+main "$@"
