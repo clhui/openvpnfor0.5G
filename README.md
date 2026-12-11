@@ -9,42 +9,80 @@
 - **免费授权**：包含 2 个免费的并发连接数，适合个人或小型团队使用。
 - **低内存优化**：自动创建并启用 Swap 交换分区，缓解低内存服务器的运行压力。
 - **防火墙自动处理**：自动检测并关闭 `ufw` 和 `firewalld`，避免连接问题。
-
 ## 安装
 
-### 前提条件
+> 需要 root 权限，命令前请加 `sudo`。
 
-- 一台拥有公网 IP 的 Linux 服务器。
-- 使用 `root` 用户执行。
+### 方式一：使用管道 (pipe)
 
-### 一键安装指令
-
-你可以使用以下任何一种方式执行脚本：
-
-**方式一：使用管道 (pipe)**
 ```bash
-wget -qO- https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh | bash
+wget -qO- https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh | sudo bash
+```
+
 或者
-curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh | bash
-```
 
-**方式二：使用进程替换 (process substitution)**
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh)
+curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh | sudo bash
 ```
-### 自定义 Swap 大小
 
-默认创建 1024MB 的 Swap。你可以通过设置 `SWAP_SIZE_MB` 环境变量来调整大小。
+### 方式二：使用进程替换 (process substitution)
 
-**方式一：使用管道 (pipe)**
 ```bash
-SWAP_SIZE_MB=2048 curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh | bash
+sudo bash <(curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh)
 ```
 
-**方式二：使用进程替换 (process substitution)**
+> ⚠️ 进程替换无法感知 curl 下载失败：网络异常时 bash 会执行空脚本并返回 0，看起来像成功了。生产环境建议用方式一，或先下载到本地再执行。
+
+## 指定版本
+
+默认安装 3.2.1，可指定其他版本。
+
+### 方式一：使用管道 (pipe)
+
 ```bash
-SWAP_SIZE_MB=2048 bash <(curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh)
+curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh | sudo bash -s -- 3.2.0
 ```
+
+### 方式二：使用进程替换 (process substitution)
+
+```bash
+sudo bash <(curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh) 3.2.0
+```
+
+## 自定义 Swap 大小
+
+默认创建 1024MB 的 Swap。可以通过设置 `SWAP_SIZE_MB` 环境变量来调整大小。
+
+> 注意：环境变量必须加在 `bash` 前面，加在 `curl` 前面不会生效。
+
+### 方式一：使用管道 (pipe)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh | sudo SWAP_SIZE_MB=2048 bash
+```
+
+### 方式二：使用进程替换 (process substitution)
+
+```bash
+sudo SWAP_SIZE_MB=2048 bash <(curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh)
+```
+
+## 参数说明
+
+| 参数 | 说明 |
+|---|---|
+| 无 | 安装/切换到默认版本 3.2.1 |
+| `3.2.0` | 指定目标版本 |
+| `-y, --yes` | 跳过交互确认 |
+| `-f, --force` | 已是指定版本时也强制重装 |
+| `-h, --help` | 查看帮助 |
+
+## 环境变量
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `SWAP_SIZE_MB` | 1024 | 需要创建 swap 时的大小（MB） |
+| `BACKUP_DIR` | /root | 配置备份存放目录 |
 
 ## Vultr 部署示例
 
