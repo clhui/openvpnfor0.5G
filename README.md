@@ -470,7 +470,27 @@ python3 scripts/build_full_profile.py shared.ovpn shared-100.ovpn
 OpenVPN 会当主机名去解析然后静默丢弃）。服务端推送的路由会被忽略，弱网下握手只发 1 条
 `PUSH_REPLY`，不会卡在 331 条控制消息上。
 
-部分手机客户端对配置体积有上限，装不上就退回 2.8KB 的标准版——分流精度低一点，但所有客户端都吃。
+**手机端有 256KB 硬限制**。OpenVPN Connect（iOS / Android）对单个配置文件大小封顶 256KB，
+330KB 会直接报 `The file size exceeds the limit of 256 KB`，导入都进不去。所以给手机用的版本
+要按体积预算裁一下：
+
+```bash
+python3 scripts/build_full_profile.py shared.ovpn shared-phone.ovpn --max-kb=240
+```
+
+实测产物 **239KB / 5475 条 / 覆盖 99.928%**，能正常导入并连接。裁剪是按前缀从粗到细保留的，
+丢掉的是零碎的 `/24`（这些地址改走 VPN，慢一点但通），不是随机砍。各精度的取舍：
+
+| 保留前缀 | 条数 | 路由体积 | 覆盖原始清单地址 |
+|---|---|---|---|
+| `≤/16` | 828 | 33KB | 95.175% |
+| `≤/20` | 1979 | 84KB | 98.870% |
+| `≤/22` | 4489 | 193KB | 99.797% |
+| `≤/23` | 5302 | 229KB | 99.915% |
+| `≤/24` | 6425 | 278KB | 99.996%（超限） |
+| 全部 | 7456 | 327KB | 100%（超限） |
+
+桌面端（Tunnelblick / OpenVPN GUI / NetworkManager）没有这个限制，可以直接用 330KB 的全量版。
 
 ## 管理面板
 
