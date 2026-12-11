@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.s
 ### 方式二：使用进程替换 (process substitution)
 
 ```bash
-sudo bash <(curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh)
 ```
 
 > ⚠️ 进程替换无法感知 curl 下载失败：网络异常时 bash 会执行空脚本并返回 0，看起来像成功了。生产环境建议用方式一，或先下载到本地再执行。
@@ -46,7 +46,7 @@ curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.s
 ### 方式二：使用进程替换 (process substitution)
 
 ```bash
-sudo bash <(curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh) 3.2.0
+bash <(curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh) 3.2.0
 ```
 
 ## 自定义 Swap 大小
@@ -64,7 +64,7 @@ curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.s
 ### 方式二：使用进程替换 (process substitution)
 
 ```bash
-sudo SWAP_SIZE_MB=2048 bash <(curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh)
+SWAP_SIZE_MB=2048 bash <(curl -fsSL https://raw.githubusercontent.com/clhui/openvpnfor0.5G/main/install.sh)
 ```
 
 ## 参数说明
