@@ -122,6 +122,7 @@ usage() {
   openvpn-ce.sh passwd <名称> <密码>  设置客户端连接密码
   openvpn-ce.sh passwd-del <名称>   清除客户端连接密码
   openvpn-ce.sh auth on|off         开启/关闭用户名密码认证
+  openvpn-ce.sh apply-routes        重新生成服务端分流路由并重启（不用重下配置）
   openvpn-ce.sh revoke <名称>       吊销客户端
   openvpn-ce.sh status              查看服务状态
 
@@ -496,6 +497,10 @@ write_server_conf() {
 auth-user-pass-verify ${AUTH_SCRIPT} via-file"
   fi
 
+  # 分流路由由服务端下发，客户端配置只留证书
+  local push_routes=""
+  push_routes=$(render_push_routes) || true
+
   cat > "$conf" <<EOF
 # OpenVPN 社区版服务端配置（由 openvpn-ce.sh 生成）
 port ${VPN_PORT}
@@ -517,6 +522,7 @@ ifconfig-pool-persist ${SERVER_DIR}/ipp.txt
 ${gw_push}
 push "dhcp-option DNS ${VPN_DNS1}"
 push "dhcp-option DNS ${VPN_DNS2}"
+${push_routes}
 
 keepalive 10 120
 data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305
@@ -660,24 +666,29 @@ fetch_cn_cidrs() {
   return 1
 }
 
-# 把分流规则写到 stdout，由 build_client 拼进 .ovpn
-render_client_routes() {
+# 把分流规则渲染成服务端的 push 指令，写到 stdout
+#
+# 为什么不写进 .ovpn：1979 条 route 会让配置文件到 86KB，OpenVPN Connect
+# 导入时报 ERR_INVALID_CONFIG: option_error: profile is too large。
+# 改成服务端 push 后 .ovpn 只剩证书（约 7KB），任何客户端都能导入；
+# 改分流规则也只需要重启服务端，不用让所有人重新下载配置。
+render_push_routes() {
   case "$SPLIT_MODE" in
     all)
-      : # 服务端已下发 redirect-gateway，客户端不需要额外路由
+      : # 服务端已下发 redirect-gateway，不需要额外路由
       ;;
     china-direct)
       local list cnt
       if ! list=$(fetch_cn_cidrs); then
-        warn "未能获取国内 IP 段清单，本次客户端仍为全局代理（国内网站会变慢）"
+        warn "未能获取国内 IP 段清单，本次为全局代理（国内网站会变慢）"
         return 0
       fi
       cnt=$(grep -cE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+' "$list" 2>/dev/null || echo 0)
       if [[ "$ROUTE_MAX_PREFIX" -gt 0 ]]; then
-        printf '# 分流: 国内大段 IP 直连（前缀 /%s 及以内），其余走 VPN\n' "$ROUTE_MAX_PREFIX"
-        printf '# 完整清单 %s 段，此处只保留大段以控制配置体积（iOS 上限 256KB）\n' "$cnt"
+        printf '  分流: 国内大段（/%s 及以内）直连，其余走 VPN；完整清单 %s 段\n' \
+          "$ROUTE_MAX_PREFIX" "$cnt" >&2
       else
-        printf '# 分流: 国内 %s 个 IP 段直连，其余走 VPN\n' "$cnt"
+        printf '  分流: 国内 %s 个 IP 段直连，其余走 VPN\n' "$cnt" >&2
       fi
       awk -v MAXP="$ROUTE_MAX_PREFIX" -F/ '
         function m(p,  i, v, o) {
@@ -694,7 +705,7 @@ render_client_routes() {
           p = $2 + 0
           if (MAXP > 0 && p > MAXP) { skip++; next }
           kept++
-          printf "route %s %s net_gateway\n", $1, m(p)
+          printf "push \"route %s %s net_gateway\"\n", $1, m(p)
         }
         END {
           if (skip > 0)
@@ -703,20 +714,19 @@ render_client_routes() {
       ;;
     foreign)
       local c
-      printf '# 分流: 只有下列国外网段走 VPN，其余全部直连\n'
       for c in "${FOREIGN_CIDRS[@]}"; do
-        printf 'route %s %s vpn_gateway\n' "${c%/*}" "$(prefix_to_mask "${c#*/}")"
+        printf 'push "route %s %s vpn_gateway"\n' "${c%/*}" "$(prefix_to_mask "${c#*/}")"
       done
       # DNS 必须走隧道，否则国外域名会被本地 DNS 污染，解析到假 IP
-      printf 'route %s 255.255.255.255 vpn_gateway\n' "$VPN_DNS1"
-      printf 'route %s 255.255.255.255 vpn_gateway\n' "$VPN_DNS2"
+      printf 'push "route %s 255.255.255.255 vpn_gateway"\n' "$VPN_DNS1"
+      printf 'push "route %s 255.255.255.255 vpn_gateway"\n' "$VPN_DNS2"
       ;;
   esac
 
   render_extra_routes
 }
 
-# 读取面板维护的自定义规则（via / direct）
+# 读取面板维护的自定义规则（via / direct），同样渲染成 push 指令
 render_extra_routes() {
   [[ -f "$EXTRA_ROUTES_FILE" ]] || return 0
 
@@ -729,14 +739,14 @@ render_extra_routes() {
       *)   net="$target"; mask="255.255.255.255" ;;
     esac
     case "$tag" in
-      via)    lines+=("route ${net} ${mask} vpn_gateway") ;;
-      direct) lines+=("route ${net} ${mask} net_gateway") ;;
+      via)    lines+=("push \"route ${net} ${mask} vpn_gateway\"") ;;
+      direct) lines+=("push \"route ${net} ${mask} net_gateway\"") ;;
     esac
   done < "$EXTRA_ROUTES_FILE"
 
   if [[ ${#lines[@]} -gt 0 ]]; then
-    printf '# 面板自定义规则（%s 条）\n' "${#lines[@]}"
     printf '%s\n' "${lines[@]}"
+    printf '  自定义规则: %s 条（面板维护）\n' "${#lines[@]}" >&2
   fi
 }
 
@@ -786,6 +796,7 @@ build_client() {
 # OpenVPN 客户端配置 - ${name}
 # 生成时间: $(date '+%Y-%m-%d %H:%M:%S')
 # 证书到期: ${not_after:-未知}
+# 分流路由由服务端下发，这里只放证书，配置文件约 7KB
 client
 dev tun
 proto ${VPN_PROTO}
@@ -801,8 +812,6 @@ auth SHA256
 verb 3
 
 EOF
-    render_client_routes
-    echo ""
     echo "<ca>"
     cat "${pki}/ca.crt"
     echo "</ca>"
@@ -1108,6 +1117,17 @@ cmd_install() {
   log "=================================================="
 }
 
+cmd_apply_routes() {
+  write_server_conf
+  if systemctl restart openvpn-server@server >/dev/null 2>&1; then
+    log "✅ 分流规则已下发到服务端并重启"
+    log "   客户端配置不用重新下载（路由走服务端 push）"
+    return 0
+  fi
+  warn "服务重启失败，请检查: journalctl -u openvpn-server@server -n 30"
+  return 1
+}
+
 cmd_status() {
   systemctl status openvpn-server@server.service --no-pager 2>/dev/null | head -15 || true
   echo ""
@@ -1141,6 +1161,7 @@ main() {
                  clear_client_password "$1" ;;
     auth)        load_state; [[ $# -ge 1 ]] || die "用法: auth on|off"
                  set_auth_mode "$1" ;;
+    apply-routes) load_state; cmd_apply_routes ;;
     revoke)      load_state; [[ $# -ge 1 ]] || die "用法: revoke <名称>"; revoke_client "$1" ;;
     status)      cmd_status ;;
     -h|--help|"") usage ;;

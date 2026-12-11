@@ -559,18 +559,26 @@ def write_routes_file(cfg):
 
 
 def regenerate_clients(cfg):
-    """重新导出所有 .ovpn，让新规则生效"""
+    """重新导出所有 .ovpn（改分流模式、有效期、认证方式后用）"""
     names = [c["name"] for c in list_clients(cfg)]
     if not names:
-        return True, "规则已保存（还没有客户端，下次新建时生效）"
+        return True, "已保存（还没有客户端，下次新建时生效）"
     failed = []
     for n in names:
         ok, out = create_client(cfg, n)
         if not ok:
             failed.append("%s（%s）" % (n, out[-100:]))
     if failed:
-        return False, "规则已保存，但重新生成失败: " + "；".join(failed)
-    return True, "规则已保存，%d 个客户端配置已重新生成，请重新下载 .ovpn" % len(names)
+        return False, "已保存，但重新生成失败: " + "；".join(failed)
+    return True, "已保存，%d 个客户端配置已重新生成，请重新下载 .ovpn" % len(names)
+
+
+def apply_split_routes(cfg):
+    """把分流规则下发到服务端并重启（路由走 push，客户端不用重下配置）"""
+    ok, out = _run_ce(cfg, ["apply-routes"], timeout=180)
+    if not ok:
+        return False, "规则已保存，但下发到服务端失败: " + out[-300:]
+    return True, "规则已生效，客户端不用重新下载配置"
 
 
 def load_cidr_list(path):
@@ -1409,7 +1417,8 @@ def card_routes(cfg, probe=""):
 <div class="card">
   <h2>代理范围 <span class="tag">域名 / IP 自定义</span></h2>
   <div class="hint" style="margin:-6px 0 12px">
-    OpenVPN 只能按 IP 分流，域名在保存时会解析成当前 IP 写进 .ovpn。
+    OpenVPN 只能按 IP 分流，域名在保存时会解析成当前 IP。
+    规则由服务端下发，改完立即生效，<b>不需要重新下载客户端配置</b>。
     CDN 站点的 IP 会变，隔一阵点一次「重新解析」即可。
   </div>
   {table}
@@ -1437,7 +1446,7 @@ def card_routes(cfg, probe=""):
   </details>
 
   <form method=post action="/routes/apply" style="margin-top:14px">
-    <button>重新解析并生成全部客户端配置</button>
+    <button>重新解析并下发到服务端</button>
   </form>
 
   <form method=post action="/routes/test" class="row" style="margin-top:14px">
@@ -2196,7 +2205,7 @@ class Handler(BaseHTTPRequestHandler):
             cfg["routes"] = routes
             save_config(cfg)
             write_routes_file(cfg)
-            ok, out = regenerate_clients(cfg)
+            ok, out = apply_split_routes(cfg)
             audit(cfg, ip, "route-add", "%s %s -> %s" % (target, via, ",".join(val)))
             msg = "%s %s → %s。%s" % (target, "走 VPN" if via == "vpn" else "直连",
                                       ", ".join(val[:4]) + ("…" if len(val) > 4 else ""), out)
@@ -2236,7 +2245,7 @@ class Handler(BaseHTTPRequestHandler):
             cfg["routes"] = list(routes.values())
             save_config(cfg)
             write_routes_file(cfg)
-            ok, out = regenerate_clients(cfg)
+            ok, out = apply_split_routes(cfg)
             audit(cfg, ip, "route-import", "ok=%d bad=%d" % (ok_n, len(bad)))
             if bad:
                 self.go("err", "导入 %d 条，%d 条失败: %s"
@@ -2250,7 +2259,7 @@ class Handler(BaseHTTPRequestHandler):
             cfg["routes"] = [e for e in cfg.get("routes", []) if e.get("target") != target]
             save_config(cfg)
             write_routes_file(cfg)
-            ok, out = regenerate_clients(cfg)
+            ok, out = apply_split_routes(cfg)
             audit(cfg, ip, "route-del", target)
             self.go("msg" if ok else "err", "已移除 %s。%s" % (target, out))
             return
@@ -2265,7 +2274,7 @@ class Handler(BaseHTTPRequestHandler):
                     e["ips"] = val
             save_config(cfg)
             n = write_routes_file(cfg)
-            ok, out = regenerate_clients(cfg)
+            ok, out = apply_split_routes(cfg)
             audit(cfg, ip, "route-refresh", "n=%d bad=%d" % (n, len(bad)))
             if bad:
                 self.go("err", "部分域名解析失败: " + "、".join(bad))
@@ -2368,7 +2377,7 @@ def auto_refresh_loop():
             if changed:
                 save_config(cfg)
                 write_routes_file(cfg)
-                regenerate_clients(cfg)
+                apply_split_routes(cfg)
                 audit(cfg, "cron", "auto-refresh", "%d 条规则 IP 有变化" % changed)
         except Exception:  # noqa: BLE001
             pass

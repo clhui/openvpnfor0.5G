@@ -238,17 +238,22 @@ sudo bash openvpn-ce.sh install --split china-direct --clients phone,laptop
 
 `--split` 决定客户端哪些流量走 VPN。国内网站打不开的问题就出在这一步：全局代理会让国内站点绕一圈美国再回来。
 
-| 模式 | 行为 | 生成的 .ovpn |
+| 模式 | 行为 | 下发路由 |
 |---|---|---|
-| `all` | 全局代理，所有流量走 VPN | 约 5 KB |
-| `china-direct`（默认） | 全部走 VPN，但中国大陆 IP 段直连 | 约 84 KB（1979 条路由） |
-| `foreign` | 只把内置的国外网段送进 VPN，其余全部直连 | 约 8 KB（93 条路由） |
+| `all` | 全局代理，所有流量走 VPN | 无额外路由 |
+| `china-direct`（默认） | 全部走 VPN，但中国大陆 IP 段直连 | 1979 条直连路由 |
+| `foreign` | 只把内置的国外网段送进 VPN，其余全部直连 | 93 条 VPN 路由 |
 
 - `china-direct` 的国内段清单部署时从 GitHub 拉取，缓存在 `/etc/openvpn/ce-cn-cidrs.txt`，拉取失败会自动回退全局代理并告警。
-- 清单共 7456 段，全部写进配置会到 327 KB，**超过 OpenVPN Connect(iOS) 的 256 KB 上限，手机会导入失败**。所以默认只保留前缀 `/20` 及以内的 1979 个大段，覆盖 98.9% 的国内 IP 空间；被省略的 1.1% 零碎网段会走 VPN，只影响速度不影响可用性。
-- 想调整精度：`--route-prefix 16` 更省（33 KB，覆盖 95.2%）、`--route-prefix 22` 更准（193 KB，覆盖 99.8%）、`--route-full` 不裁剪（327 KB，仅桌面端可用）。
+- **路由由服务端 `push` 下发，不写进 `.ovpn`**。客户端配置只有证书，约 **2.7 KB**。
+  早期版本把 1979 条 `route` 写进配置文件，会到 86 KB，OpenVPN Connect 导入时直接报
+  `ERR_INVALID_CONFIG: option_error: profile is too large`（真实上限远低于文档说的 256 KB）。
+  改成服务端下发后配置小到任何客户端都能导入，而且改分流规则不用让所有人重新下载配置。
+- 清单共 7456 段，默认只下发前缀 `/20` 及以内的 1979 个大段，覆盖 98.9% 的国内 IP 空间；
+  被省略的 1.1% 零碎网段会走 VPN，只影响速度不影响可用性。
+  现在没有配置文件体积限制了，想要更准可以用 `--route-prefix 22`（约 5000 条）或 `--route-full`。
 - `foreign` 内置 Google/YouTube、Cloudflare（OpenAI、Claude）、GitHub、Telegram、X、Meta、Wikipedia、Netflix、AWS、Fastly、Discord 等网段，可按需增删。
-- 改了模式或裁剪精度必须重新生成 `.ovpn`，分流规则写在客户端配置里。
+- 改了模式或裁剪精度执行 `apply-routes` 即可，`.ovpn` 不用重新下载。
 
 ### 子命令
 
@@ -261,6 +266,7 @@ sudo bash openvpn-ce.sh install --split china-direct --clients phone,laptop
 | `passwd <名称> <密码>` | 设置客户端连接密码 |
 | `passwd-del <名称>` | 清除客户端连接密码 |
 | `auth on\|off` | 开启/关闭用户名密码认证 |
+| `apply-routes` | 重新生成服务端分流路由并重启（客户端不用重下配置） |
 | `revoke <名称>` | 吊销客户端 |
 | `status` | 查看服务状态与当前连接 |
 
