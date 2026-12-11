@@ -1345,6 +1345,16 @@ button:hover,.btn:hover{border-color:#c9ced6;background:#fafbfc}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .row input[type=text]{flex:1;min-width:180px}
 .row select{width:auto;min-width:96px}
+.subcard{margin-top:14px;padding:12px 14px;border:1px solid var(--line);
+border-radius:8px;background:#fafbfc}
+.subhead{display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;
+margin-bottom:6px}
+.subdiv{height:1px;background:var(--line);margin:12px 0}
+.check{display:inline-flex;align-items:center;gap:6px;font-size:13px;
+color:var(--muted);white-space:nowrap;cursor:pointer;user-select:none}
+.check input{margin:0}
+code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;
+background:#f1f3f5;padding:1px 4px;border-radius:4px}
 .msg{padding:10px 12px;border-radius:6px;margin-bottom:14px;font-size:13px}
 .msg.ok{background:#ecfdf3;color:var(--ok);border:1px solid #c7f0d6}
 .msg.err{background:#fef2f2;color:var(--danger);border:1px solid #f5cdcd}
@@ -1523,39 +1533,41 @@ def card_clients(cfg, clients):
 
     has_shared = os.path.isfile(os.path.join(cfg["clients_dir"], "shared.ovpn"))
     has_full = os.path.isfile(os.path.join(cfg["clients_dir"], "shared-100.ovpn"))
-    shared_hint = ("一份文件装到所有设备，多台同时在线不会互相顶掉。"
-                   + ("连接时用户名密码填自己的账号（面板上设过密码的任一账号）。"
-                      if auth_on else "导入即可连，不需要账号密码。"))
+    auth_hint = ("连接时用户名密码填自己的账号（面板上设过密码的任一账号）。"
+                 if auth_on else "导入即可连，不需要账号密码。")
+    dl_shared = ('<a class="btn" href="/download/shared">下载共享配置</a>'
+                 if has_shared else "")
+    dl_full = ('<a class="btn" href="/download/shared-100">下载 100% 全量版</a>'
+               if has_full else "")
+    # 注意：<form> 必须是 .row 本身，不能塞在 .row 里——否则 checkbox 和按钮
+    # 会在 form 内部竖着排，外面那行看起来就是错位的。
     shared_block = (
-        '<div style="margin-top:14px;padding:12px 14px;border:1px solid var(--line);'
-        'border-radius:8px;background:#fafbfc">'
-        '<div style="font-size:13px;font-weight:600;margin-bottom:4px">'
-        '共享配置 <span class="tag">一份多端</span></div>'
-        '<div class="hint" style="margin:0 0 8px">%s</div>'
-        '<div class="row">%s'
-        '<form method=post action="/clients/shared">'
-        '<label class="hint" style="display:flex;align-items:center;gap:6px;margin:0 8px 0 0">'
-        '<input type="checkbox" name="nopass" value="1">免密版</label>'
-        '<button class="primary">%s</button></form>'
+        '<div class="subcard">'
+        '<div class="subhead">共享配置 <span class="tag">一份多端</span></div>'
+        '<div class="hint" style="margin:0 0 10px">'
+        '一份文件装到所有设备，多台同时在线不会互相顶掉。<br>'
+        + auth_hint +
         '</div>'
-        '<div class="hint" style="margin:12px 0 6px">'
-        '<b>100%% 全量版</b>：把国内网段写进配置文件本身（约 330KB / 7456 条），'
-        '握手只发 1 条 PUSH_REPLY，弱网也不卡。'
-        '<b>只有 OpenVPN GUI / Tunnelblick / NetworkManager 能导入</b>——'
-        'OpenVPN Connect（含 Windows 桌面版）会报 '
-        '<code>profile is too large</code>，它只吃上面那份 2.8KB 的标准版。'
+        '<form method=post action="/clients/shared" class="row" style="margin:0">'
+        + dl_shared +
+        '<label class="check"><input type="checkbox" name="nopass" value="1">免密版</label>'
+        '<button class="primary">'
+        + ("重新生成共享配置" if has_shared else "生成共享配置") +
+        '</button></form>'
+        '<div class="subdiv"></div>'
+        '<div class="hint" style="margin:0 0 10px">'
+        '<b>100% 全量版</b>：国内网段写进配置本身（约 330KB / 7456 条），'
+        '握手只发 1 条 PUSH_REPLY，弱网也不卡；但只有 '
+        '<b>OpenVPN GUI / Tunnelblick / NetworkManager</b> 能导入，'
+        'OpenVPN Connect（含 Windows 桌面版）会报 <code>profile is too large</code>，'
+        '它只吃上面那份 2.8KB 标准版。'
         '</div>'
-        '<div class="row">%s'
-        '<form method=post action="/clients/full">'
-        '<button>%s</button></form>'
-        '</div></div>'
-        % (shared_hint,
-           ('<a class="btn" href="/download/shared">下载共享配置</a>'
-            if has_shared else ''),
-           "重新生成共享配置" if has_shared else "生成共享配置",
-           ('<a class="btn" href="/download/shared-100">下载 100% 全量版</a>'
-            if has_full else ''),
-           "重新生成全量版" if has_full else "生成 100% 全量版"))
+        '<form method=post action="/clients/full" class="row" style="margin:0">'
+        + dl_full +
+        '<button>' + ("重新生成全量版" if has_full else "生成 100% 全量版") +
+        '</button></form>'
+        '</div>'
+    )
 
     return (
         '<div class="card">'
