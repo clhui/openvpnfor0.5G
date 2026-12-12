@@ -771,6 +771,85 @@ def write_route_max_prefix(cfg, value):
     return True, "ok"
 
 
+def write_split_mode(cfg, mode):
+    """切换路由模型：all（全走隧道）/ china-direct（排除国内）/ foreign（只走境外段）"""
+    if mode not in ("all", "china-direct", "foreign"):
+        return False, "未知的路由模型: %s" % mode
+    path = cfg["install_conf"]
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        return False, "读不到 %s: %s" % (path, e)
+    hit = False
+    for i, line in enumerate(lines):
+        if line.startswith("SPLIT_MODE="):
+            lines[i] = "SPLIT_MODE=%s" % mode
+            hit = True
+    if not hit:
+        lines.append("SPLIT_MODE=%s" % mode)
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError as e:
+        return False, "写入失败: %s" % e
+    return True, "ok"
+
+
+def read_foreign_list(cfg):
+    """面板维护的境外网段清单（一行一条 CIDR）"""
+    out = []
+    try:
+        with open(cfg["foreign_cidr_file"], "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                try:
+                    out.append(ipaddress.ip_network(line, strict=False))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return out
+
+
+def write_foreign_list(cfg, text):
+    """整份覆盖境外网段清单，返回 (ok, 提示, 有效条数)"""
+    nets, bad = [], []
+    for raw in (text or "").replace("，", "\n").replace(",", "\n").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(line, strict=False))
+        except ValueError:
+            bad.append(line[:40])
+    if not nets:
+        return False, "一条有效网段都没有，拒绝保存（会退化成全局直连）", 0
+    merged = list(ipaddress.collapse_addresses(nets))
+    body = "# source=panel\n"
+    body += "# 境外网段清单：一行一条 CIDR，切到「只走境外段」时按这个下发\n"
+    body += "\n".join(str(n) for n in merged) + "\n"
+    path = cfg["foreign_cidr_file"]
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.replace(tmp, path)
+    except OSError as e:
+        return False, "写入失败: %s" % e
+    msg = "已保存 %d 条" % len(merged)
+    if len(merged) != len(nets):
+        msg += "（%d 条合并成 %d 条）" % (len(nets), len(merged))
+    if bad:
+        msg += "；忽略无法解析的 %d 行（%s）" % (len(bad), ", ".join(bad[:3]))
+    return True, msg, len(merged)
+
+
 def _mask_to_prefix(mask):
     try:
         return sum(bin(int(x)).count("1") for x in mask.split("."))
@@ -823,12 +902,12 @@ def server_push_stats(cfg):
     return stats
 
 
-def route_decision(cfg, ip_str):
+def route_decision(cfg, ip_str, mode=None):
     """判定单个 IP 的实际走向。
 
     返回 {'via': 'vpn'|'direct'|None, 'reason': str, 'note': str,
           'prefix': int|None, 'net': str, 'mode': str}
-    via 为 None 表示判断不了。
+    via 为 None 表示判断不了。mode 传值表示「按另一种模型预演」。
     """
     d = {"via": None, "reason": "无法判断", "note": "",
          "prefix": None, "net": "", "mode": "", "source": ""}
@@ -856,7 +935,7 @@ def route_decision(cfg, ip_str):
             "走 VPN" if d["via"] == "vpn" else "直连", best_net)
         return d
 
-    mode = read_split_mode(cfg)
+    mode = mode or read_split_mode(cfg)
     d["mode"] = mode
     if mode == "all":
         d["via"], d["reason"] = "vpn", "走 VPN（全局代理）"
@@ -897,18 +976,18 @@ def route_decision(cfg, ip_str):
     if mode == "foreign":
         nets = cidr_list(cfg["foreign_cidr_file"])
         if not nets:
-            d["via"], d["reason"] = "direct", "直连（国外清单缺失，没有路由可下发）"
+            d["via"], d["reason"] = "direct", "直连（境外网段清单缺失，没有路由可下发）"
             return d
         hit = None
         for net in nets:
             if ip in net and (hit is None or net.prefixlen > hit.prefixlen):
                 hit = net
         if hit is None:
-            d["via"], d["reason"] = "direct", "直连（不在内置国外段）"
+            d["via"], d["reason"] = "direct", "直连（不在境外网段清单里）"
             return d
         d["via"] = "vpn"
         d["prefix"], d["net"] = hit.prefixlen, str(hit)
-        d["reason"] = "走 VPN（命中内置国外段 %s）" % hit
+        d["reason"] = "走 VPN（命中境外网段清单 %s）" % hit
         return d
 
     d["reason"] = "无法判断（未读取到分流模式）"
@@ -919,6 +998,39 @@ def decide_route(cfg, ip_str):
     """判断某个 IP 的走向，用于界面上的规则命中测试"""
     d = route_decision(cfg, ip_str)
     return d["reason"] + ("；" + d["note"] if d["note"] else "")
+
+
+MODE_LABEL = {"all": "全走隧道", "china-direct": "排除国内", "foreign": "只走境外段"}
+MODE_DESC = {
+    "china-direct": "默认全走隧道，国内网段改直连。没见过的国内站只是变慢，还能开。",
+    "foreign": "默认全走直连，只把清单里的境外网段塞进隧道。清单外的境外站会打不开。",
+    "all": "所有流量都走隧道，不做任何分流。",
+}
+
+
+def alt_mode_hint(cfg, ip, cur_via):
+    """命中测试里附带一句「换成另一种模型会怎样」，切之前先预演"""
+    cur = read_split_mode(cfg)
+    same = None
+    for m in ("china-direct", "foreign"):
+        if m == cur:
+            continue
+        d = route_decision(cfg, ip, m)
+        if d["via"] and d["via"] != cur_via:
+            return "；切到「%s」会变成%s" % (
+                MODE_LABEL[m], "走 VPN" if d["via"] == "vpn" else "直连")
+        same = same or m
+    if same:
+        return "；切到「%s」结果相同" % MODE_LABEL[same]
+    return ""
+
+
+def _ip_line(cfg, ip):
+    d = route_decision(cfg, ip)
+    txt = d["reason"] + ("；" + d["note"] if d["note"] else "")
+    if d["via"]:
+        txt += alt_mode_hint(cfg, ip, d["via"])
+    return txt
 
 
 def decide_dns(cfg, domain):
@@ -941,9 +1053,9 @@ def explain(cfg, target):
     if kind in ("ip", "cidr"):
         for ip in val:
             if "/" in ip:
-                out.append("%s 整段 → %s" % (ip, decide_route(cfg, ip.split("/")[0])))
+                out.append("%s 整段 → %s" % (ip, _ip_line(cfg, ip.split("/")[0])))
             else:
-                out.append("%s → %s" % (ip, decide_route(cfg, ip)))
+                out.append("%s → %s" % (ip, _ip_line(cfg, ip)))
         return out
     out.append("DNS：%s" % decide_dns(cfg, t))
     if kind is None:
@@ -951,7 +1063,7 @@ def explain(cfg, target):
         return out
     out.append("解析到 %d 个 IP：" % len(val))
     for ip in val:
-        out.append("　%s → %s" % (ip, decide_route(cfg, ip)))
+        out.append("　%s → %s" % (ip, _ip_line(cfg, ip)))
     return out
 
 
@@ -1825,7 +1937,89 @@ def push_msg_count(prefix, count):
     return max(1, int(round(count / 20.7)))
 
 
+def clear_ccd(cfg):
+    """切到非「排除国内」模型时清掉分类/场景的 ccd，避免残留 net_gateway 冒充分流"""
+    d = cfg["ccd_dir"]
+    n = 0
+    for name in ccd_names(cfg):
+        p = os.path.join(d, name)
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+                n += 1
+            except OSError:
+                pass
+    return n
+
+
+def card_model(cfg):
+    cur = read_split_mode(cfg)
+    nets = read_foreign_list(cfg)
+    stats = push_profile_stats(cfg) or {}
+    maxp = read_route_max_prefix(cfg)
+    base = stats.get(maxp) or {}
+    base_cnt = base.get("count", 0)
+    base_msg = push_msg_count(maxp, base_cnt)
+    fn = len(nets)
+    fmsg = fn + 2                      # 两条给客户端 DNS 走隧道
+    rows = [
+        ("china-direct", "排除国内（推荐）",
+         "%d 段 · %d 条控制消息 · 猜错只是变慢" % (base_cnt, base_msg)),
+        ("foreign", "只走境外段",
+         "%d 段 · %d 条控制消息 · 猜错就打不开" % (fn, fmsg)),
+        ("all", "全走隧道", "0 条路由 · 所有流量绕服务器一圈"),
+    ]
+    opts = ""
+    for val, name, desc in rows:
+        sel = " selected" if val == cur else ""
+        opts += ('<option value="%s"%s>%s — %s</option>'
+                 % (val, sel, html.escape(name), html.escape(desc)))
+    label = MODE_LABEL.get(cur, cur)
+    desc = MODE_DESC.get(cur, "未读取到分流模式，可能是手工改过配置。")
+    lines = "\n".join(html.escape(str(n)) for n in nets)
+    extra = ""
+    if cur == "foreign" and not nets:
+        extra = ('<div class="msg err" style="margin:12px 0 0">境外网段清单是空的，'
+                 '现在等于全直连——任何境外站都打不开。先补一份清单。</div>')
+    return f"""
+<div class="card">
+  <h2>路由模型 <span class="tag">{html.escape(label)}</span></h2>
+  <div class="hint" style="margin:-6px 0 12px">
+    决定隧道是「默认」还是「例外」。这是分流的根开关：<b>精度、业务分类、工作场景
+    三张卡片只在「排除国内」下有意义</b>，换模型后它们下发的东西会一起失效。
+  </div>
+  <form method=post action="/split/model" class="row">
+    <select name="mode" style="flex:1">{opts}</select>
+    <button class="primary">切换并下发</button>
+  </form>
+  <div class="hint">{html.escape(desc)}</div>
+  {extra}
+  <div class="hint">切换后<b>已在线的设备要断开重连</b>才会换路由：push 的路由只在建连时下发一次。</div>
+  <details style="margin-top:14px">
+    <summary style="cursor:pointer;font-size:13px">境外网段清单（{fn} 条，切到「只走境外段」时按它下发）</summary>
+    <form method=post action="/split/foreign" style="margin-top:10px">
+      <textarea name="cidrs" rows="12" class="mono"
+        placeholder="一行一条 CIDR，例如 140.82.112.0/20">{lines}</textarea>
+      <div class="hint" style="margin:8px 0 0">
+        保存时会做一次合并去重。清单外的境外站不会被代理，这也是这个模型唯一的风险来源。
+      </div>
+      <button class="primary" style="margin-top:8px">保存清单</button>
+    </form>
+  </details>
+</div>
+"""
+
+
 def card_precision(cfg):
+    if read_split_mode(cfg) != "china-direct":
+        return f"""
+<div class="card">
+  <h2>分流精度 <span class="tag">当前模型下不适用</span></h2>
+  {model_banner(cfg)}
+  <div class="hint">精度只是「排除国内」模型里的一个参数：把国内直连段裁剪到多粗。
+  换成别的模型后，国内段根本不参与下发，这里没有可调的东西。</div>
+</div>
+"""
     cur = read_route_max_prefix(cfg)
     stats = push_profile_stats(cfg)
     opts = ""
@@ -2314,6 +2508,17 @@ def role_stats(cfg, data, rid):
     return out
 
 
+def model_banner(cfg):
+    """这两张卡片只在「排除国内」模型下成立，换模型后要明确告知"""
+    mode = read_split_mode(cfg)
+    if mode == "china-direct":
+        return ""
+    return ('<div class="msg warn" style="margin:0 0 12px">'
+            '当前路由模型是「%s」，这张卡片<b>不生效</b>：它的作用是在'
+            '「默认走隧道」的基础上给国内站开直连，模型换了前提就没了。</div>'
+            % MODE_LABEL.get(mode, mode))
+
+
 def card_roles(cfg):
     data = load_cats(cfg)
     roles = data.get("roles") or {}
@@ -2385,6 +2590,7 @@ def card_roles(cfg):
     return f"""
 <div class="card">
   <h2>工作场景 <span class="tag">一键切换，当前在做什么</span></h2>
+  {model_banner(cfg)}
   <div class="hint" style="margin:-6px 0 12px">
     「网段分类」管国内大段整体直连到什么粗细；这里按<b>你现在做的事</b>，
     把一批国内专业站补成直连。跨境电商的 ERP/物流/单一窗口、学术的知网/基金委、
@@ -2479,6 +2685,7 @@ def card_cats(cfg):
 <div class="card">
   <h2>业务分类 <span class="tag">叠加在网段分类之上</span></h2>
   {ready_hint}
+  {model_banner(cfg)}
   <div class="hint" style="margin:-6px 0 12px">
     网段分类决定「国内大段整体直连到什么粗细」，这里决定「某类业务单独怎么办」。
     <b>强制直连</b>只补基础没有的更具体网段；<b>强制走 VPN</b>会下发比基础更具体的
@@ -2937,6 +3144,7 @@ def dashboard(cfg, msg="", err="", warn="", probe=""):
             + card_online(cfg, online)
             + card_services(cfg)
             + card_mode(cfg)
+            + card_model(cfg)
             + card_precision(cfg)
             + card_roles(cfg)
             + card_cats(cfg)
@@ -3638,6 +3846,64 @@ class Handler(BaseHTTPRequestHandler):
             self.go("msg" if ok else "err",
                     "%s 已续期到 %s 天后，需要重新下载配置" % (name, days)
                     if ok else "续期失败: " + out)
+            return
+
+        if path == "/split/model":
+            mode = form.get("mode", "").strip()
+            if mode not in ("all", "china-direct", "foreign"):
+                self.go("err", "未知的路由模型: " + mode)
+                return
+            if mode == "foreign" and not read_foreign_list(cfg):
+                self.go("err", "境外网段清单是空的，切过去等于全直连。"
+                               "先在「境外网段清单」里填一份再切。")
+                return
+            ok, out = write_split_mode(cfg, mode)
+            if not ok:
+                audit(cfg, ip, "split-model", "%s -> %s" % (mode, out))
+                self.go("err", "保存路由模型失败: " + out)
+                return
+            aok, aout = apply_split_routes(cfg)
+            cleared = 0
+            if mode != "china-direct":
+                try:
+                    cleared = clear_ccd(cfg)   # 分类/场景的增量在新模型下不成立
+                except OSError:
+                    pass
+            elif aok:
+                try:
+                    sync_ccd(cfg)              # 切回来，分类增量重新补上
+                except OSError:
+                    pass
+            audit(cfg, ip, "split-model", "%s -> %s"
+                  % (mode, "ok" if aok else aout[-80:]))
+            if not aok:
+                self.go("err", "路由模型已保存，但下发失败: " + aout)
+                return
+            tip = "；已清掉 %d 个分类 ccd" % cleared if cleared else ""
+            self.go("msg", "路由模型已切到「%s」%s。已在线的设备要断开重连才会换路由。"
+                    % (MODE_LABEL.get(mode, mode), tip))
+            return
+
+        if path == "/split/foreign":
+            text = form.get("cidrs", "")
+            ok, out, cnt = write_foreign_list(cfg, text)
+            if not ok:
+                audit(cfg, ip, "split-foreign", "reject: " + out)
+                self.go("err", "保存境外清单失败: " + out)
+                return
+            mode = read_split_mode(cfg)
+            if mode == "foreign":
+                aok, aout = apply_split_routes(cfg)
+                audit(cfg, ip, "split-foreign", "%d 条 -> %s"
+                      % (cnt, "ok" if aok else aout[-80:]))
+                if not aok:
+                    self.go("err", "清单已保存（%s），但下发失败: %s" % (out, aout))
+                    return
+                self.go("msg", "境外清单%s，已重新下发，客户端需重连生效" % out)
+            else:
+                audit(cfg, ip, "split-foreign", "%d 条 -> saved" % cnt)
+                self.go("msg", "境外清单%s。当前不是「只走境外段」，这份清单先存着，"
+                               "切换模型后生效。" % out)
             return
 
         if path == "/split/precision":
