@@ -207,26 +207,6 @@ install_panel_bin() {
   log "面板已安装到 $PANEL_BIN"
 
   install_full_profile_script
-  install_cn_apnic
-}
-
-# 「业务分类」判断某个 IP 是不是国内的，用的是 APNIC 中国分配段（比 ce-cn-cidrs 全）
-install_cn_apnic() {
-  local dst="/etc/openvpn/ce-cn-apnic.txt" src tmp
-  [[ -s "$dst" ]] && { log "APNIC 中国段已存在: $dst"; return 0; }
-  for src in "$PWD/scripts/cn-apnic.txt" \
-             "$(dirname "${BASH_SOURCE[0]:-/dev/null}")/scripts/cn-apnic.txt"; do
-    [[ -f "$src" ]] || continue
-    install -m 0644 "$src" "$dst" && { log "APNIC 中国段: $dst"; return 0; }
-  done
-  tmp=$(mktemp /tmp/cn-apnic.XXXXXX) || return 1
-  if curl -fsSL --retry 2 --connect-timeout 15 -o "$tmp" \
-        "${PANEL_RAW_BASE}/scripts/cn-apnic.txt" 2>/dev/null; then
-    install -m 0644 "$tmp" "$dst" && { log "APNIC 中国段: $dst"; rm -f "$tmp"; return 0; }
-  fi
-  rm -f "$tmp"
-  warn "没拿到 cn-apnic.txt，业务分类里不在主清单中的国内 IP 会被跳过（其余不受影响）"
-  return 1
 }
 
 # 「生成 100% 全量版」按钮依赖这个脚本，缺了按钮会报错，所以装上（失败不致命）
@@ -611,6 +591,13 @@ main() {
 
   install_deps
   install_panel_bin
+
+  # 面板会在「路由模型」里调 openvpn-ce.sh set-split，旧脚本没有这个子命令。
+  # 这里只提示、不自动覆盖：服务器上的脚本可能被本地改过，静默替换风险更大。
+  if [[ -f "$CE_BIN" ]] && ! grep -q 'set-split)' "$CE_BIN" 2>/dev/null; then
+    warn "已安装的 ${CE_BIN} 是旧版本：面板的「路由模型」切换会失效。"
+    warn "更新命令： curl -fsSL ${PANEL_RAW_BASE}/openvpn-ce.sh -o ${CE_BIN} && chmod 0755 ${CE_BIN}"
+  fi
 
   local hash cert key keep_pass=false
   if [[ -n "$ADMIN_PASS" ]]; then
