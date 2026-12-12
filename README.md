@@ -272,7 +272,7 @@ sudo bash openvpn-ce.sh install --split china-direct --clients phone,laptop
 |---|---|---|
 | `all` | 全局代理，所有流量走 VPN | 无额外路由 |
 | `china-direct`（默认） | 全部走 VPN，但中国大陆 IP 段直连 | 2677 条直连路由 |
-| `foreign` | 只把内置的国外网段送进 VPN，其余全部直连 | 93 条 VPN 路由 |
+| `foreign` | 只把清单里的境外网段送进 VPN，其余全部直连 | 103 条 VPN 路由（+2 条 DNS = 105 条控制消息） |
 
 - `china-direct` 的国内段清单部署时从 GitHub 拉取，缓存在 `/etc/openvpn/ce-cn-cidrs.txt`，拉取失败会自动回退全局代理并告警。
 - **路由由服务端 `push` 下发，不写进 `.ovpn`**。客户端配置只有证书，约 **2.7 KB**。
@@ -301,9 +301,22 @@ sudo bash openvpn-ce.sh install --split china-direct --clients phone,laptop
   又要拆成 370 条控制消息，两个上限同时踩。
 - 精度可在面板「分流精度」里选：`100%` / `/24` / `/22` / `/21`（默认）/ `/20` / `/16` / `/12`，
   保存后自动重算并重启，客户端不用重新下载。命令行对应 `--route-full`、`--route-prefix 21`。
-- `foreign` 模式不需要枚举「所有国外网段」：`china-direct` 下非国内地址自动走 VPN，
-  这比任何手工维护的国外清单都完整。
-- `foreign` 内置 Google/YouTube、Cloudflare（OpenAI、Claude）、GitHub、Telegram、X、Meta、Wikipedia、Netflix、AWS、Fastly、Discord 等网段，可按需增删。
+- `foreign` 的清单在面板「路由模型 → 境外网段清单」里维护，默认 **103 条**：Google/YouTube、
+  Cloudflare（OpenAI、Claude）、GitHub、Telegram、X、Meta、Wikipedia、Netflix、AWS、Fastly、
+  Discord，加上 Akamai（`23.32/11`、`2.16/13`、`104.64/10`）、Apple（`17/8`）、
+  Microsoft/Azure（`20/8`、`40.64/10`）和 DigitalOcean / Vultr / Linode 的常用机房段。
+- **为什么默认不是 `foreign`**：两种模型「猜错」的代价不对称。`china-direct` 漏判一个国内站，
+  结果是它绕一圈美国——慢，但打得开；`foreign` 漏判一个境外站，结果是它直连——打不开，
+  而这正是开 VPN 的目的。境外站也比国内更难枚举：一个页面会拉主站、静态资源、字体、视频分片，
+  分散在 Cloudflare / Akamai / Fastly / 自建机房里，清单只能人工维护；国内段有 APNIC 分配表
+  可以整份拉取，永远比手写清单完整。
+- 反过来，`foreign` 适合「就固定上那二三十个站」：公司内网、几个 SaaS 后台、SSH 到某台机器。
+  语义清楚、路由表干净、控制消息少，也不依赖国内段快照的更新。
+- 切换：面板「路由模型」三选一，或 `openvpn-ce.sh set-split foreign`。**已在线的设备要断开重连**，
+  push 的路由只在建连时下发一次。切到非 `china-direct` 后，精度、业务分类、工作场景三张卡片
+  自动失效（它们的前提是「默认全走隧道」），分类写下的 ccd 会被清空；切回来会重新生成。
+- 面板「代理范围」的命中测试会附带另一种模型的判定（「切到「只走境外段」会变成直连」），
+  切之前先拿要用的域名预演一遍。
 - 改了模式或裁剪精度执行 `apply-routes` 即可，`.ovpn` 不用重新下载。
 - 面板「**生效清单**」页把当前在用的规则摊开：模式与精度、国内段总数/实际下发条数、
   全部下发网段（可展开或导出 `routes.txt`）、域名白名单、自定义规则。
