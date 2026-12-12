@@ -63,18 +63,18 @@ CN_CIDR_URLS=(
 # foreign 模式使用的国外网段（可按需增删，格式 CIDR）
 FOREIGN_CIDRS=(
   # Google / YouTube
-  142.250.0.0/15 142.251.0.0/16 172.217.0.0/16 172.253.0.0/16 173.194.0.0/16
+  142.250.0.0/15 172.217.0.0/16 172.253.0.0/16 173.194.0.0/16
   216.58.192.0/19 216.239.32.0/19 74.125.0.0/16 64.233.160.0/19 66.102.0.0/20
   66.249.64.0/19 108.177.0.0/17 209.85.128.0/17 72.14.192.0/18
   # Google Cloud
-  34.64.0.0/10 35.184.0.0/13 35.190.0.0/17 104.196.0.0/14 130.211.0.0/22
+  34.64.0.0/10 35.184.0.0/13 104.196.0.0/14 130.211.0.0/22
   # Cloudflare（OpenAI / ChatGPT / Claude / 大量站点都在后面）
   104.16.0.0/12 172.64.0.0/13 162.158.0.0/15 188.114.96.0/20 190.93.240.0/20
   197.234.240.0/22 198.41.128.0/17 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22
   141.101.64.0/18 108.162.192.0/18 131.0.72.0/22 173.245.48.0/20
   # GitHub
-  140.82.112.0/20 143.55.64.0/20 185.199.108.0/22 192.30.252.0/22
-  20.201.28.0/24 20.205.243.0/24 20.27.177.0/24
+  # Pages 段已含在「其它常用」的 185.199.0.0/16 里，不重复列
+  140.82.112.0/20 143.55.64.0/20 192.30.252.0/22
   # Telegram
   91.108.0.0/16 149.154.160.0/20 91.105.192.0/23 185.76.151.0/24
   # X / Twitter
@@ -94,12 +94,48 @@ FOREIGN_CIDRS=(
   # Fastly（Reddit / PyPI / 大量站点）
   151.101.0.0/16 199.232.0.0/16 23.235.32.0/20
   # Discord / Twitch / Spotify
-  66.22.196.0/22 52.223.0.0/17 185.42.204.0/22 35.186.224.0/19
+  66.22.196.0/22 52.223.0.0/17 185.42.204.0/22
   # Microsoft 全球（Bing / Office / Copilot）
   13.107.0.0/16 204.79.197.0/24
   # 其它常用
   212.58.244.0/22 146.75.0.0/16 185.199.0.0/16
+  # Akamai（铺得比 Cloudflare 还广，大量海外站点与企业后台在它后面）
+  23.32.0.0/11 2.16.0.0/13 104.64.0.0/10 184.24.0.0/13
+  # Apple（App Store / iCloud 全球节点）
+  17.0.0.0/8
+  # Microsoft / Azure（Office、Teams、Copilot 的海外入口；20/8 已含 GitHub 那几个 /24）
+  20.0.0.0/8 40.64.0.0/10
+  # 自建站常用机房（DigitalOcean / Vultr / Linode）
+  104.131.0.0/16 159.65.0.0/16 167.99.0.0/16 143.198.0.0/16 206.189.0.0/16
+  45.32.0.0/15 108.61.0.0/16 149.28.0.0/16
+  45.56.0.0/16 45.79.0.0/16 172.104.0.0/15 139.162.0.0/16
 )
+
+# 清单落盘后以文件为准：面板改过的境外网段不能被内置默认值盖回去。
+# 文件不存在或读不出内容时才用上面的内置表。
+load_foreign_cidrs_file() {
+  [[ -s "$FOREIGN_CIDR_FILE" ]] || return 0
+  # 文件首行标明来源：panel = 面板里改过，永远以它为准；
+  # 其它（含老版本落盘的无标记副本）= 内置表的快照，升级后整体换成新的内置表，
+  # 否则新补的缺口永远进不来。
+  if [[ "$(head -n 1 "$FOREIGN_CIDR_FILE" 2>/dev/null)" != "# source=panel" ]]; then
+    printf '%s\n' "# source=builtin" "${FOREIGN_CIDRS[@]}" > "$FOREIGN_CIDR_FILE" 2>/dev/null || true
+    return 0
+  fi
+  local -a from_file=()
+  local line
+  while read -r line; do
+    line="${line%%#*}"
+    line="$(printf '%s' "$line" | tr -d '[:space:]')"
+    [[ -z "$line" ]] && continue
+    [[ "$line" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]] || continue
+    from_file+=("$line")
+  done < "$FOREIGN_CIDR_FILE"
+  if [[ ${#from_file[@]} -gt 0 ]]; then
+    FOREIGN_CIDRS=("${from_file[@]}")
+  fi
+}
+load_foreign_cidrs_file
 
 EASYRSA_SRC="/usr/share/easy-rsa"
 EASYRSA_DIR="/etc/openvpn/easy-rsa"
@@ -158,6 +194,7 @@ usage() {
   openvpn-ce.sh limit-default <N>    默认并发上限（默认 5；超出踢最早的会话）
   openvpn-ce.sh auth on|off         开启/关闭用户名密码认证
   openvpn-ce.sh apply-routes        重新生成服务端分流路由并重启（不用重下配置）
+  openvpn-ce.sh set-split <模式>     切换分流模型：all / china-direct / foreign
   openvpn-ce.sh revoke <名称>       吊销客户端
   openvpn-ce.sh status              查看服务状态
   openvpn-ce.sh diag                「连上了但没网」逐层体检（隧道 / 转发 / 解析）
@@ -216,9 +253,10 @@ DEFAULT_MAX_CLIENTS=${DEFAULT_MAX_CLIENTS}
 EOF
   chmod 600 "$STATE_FILE"
 
-  # 内置国外网段落盘，供面板做规则命中测试
-  if [[ ${#FOREIGN_CIDRS[@]} -gt 0 ]]; then
-    printf '%s\n' "${FOREIGN_CIDRS[@]}" > "$FOREIGN_CIDR_FILE" 2>/dev/null || true
+  # 内置国外网段落盘，供面板做规则命中测试。
+  # 只写一次：文件一旦存在就以面板维护的版本为准，重装/重启不能覆盖用户改过的清单。
+  if [[ ${#FOREIGN_CIDRS[@]} -gt 0 && ! -s "$FOREIGN_CIDR_FILE" ]]; then
+    printf '%s\n' "# source=builtin" "${FOREIGN_CIDRS[@]}" > "$FOREIGN_CIDR_FILE" 2>/dev/null || true
   fi
 }
 
@@ -988,10 +1026,6 @@ ensure_limit_directives() {
     || printf 'management 127.0.0.1 %s %s\n' "$port" "$MGMT_PASS" >> "$conf"
   grep -q '^setenv CE_LIMIT_MGMT_PORTS' "$conf" \
     || printf 'setenv CE_LIMIT_MGMT_PORTS "7505 7506"\n' >> "$conf"
-  # 业务分类按客户端下发路由，面板会往这个目录里写 <CN> 文件
-  mkdir -p /etc/openvpn/ccd
-  grep -q '^client-config-dir ' "$conf" \
-    || printf 'client-config-dir /etc/openvpn/ccd\n' >> "$conf"
 }
 
 # 重写 limits 文件：保留注释与其他账号，只替换目标账号那一行
@@ -1076,7 +1110,7 @@ vpn_group_name() {
 }
 
 write_server_conf() {
-  mkdir -p "$SERVER_DIR" "$LOG_DIR" /etc/openvpn/ccd
+  mkdir -p "$SERVER_DIR" "$LOG_DIR"
   local conf="${SERVER_DIR}/server.conf"
 
   # 并发上限依赖的三件套：执行脚本、名单文件、管理接口密码
@@ -1149,8 +1183,6 @@ management 127.0.0.1 7505 ${MGMT_PASS}
 setenv CE_LIMIT_MGMT_PORTS "7505 7506"
 # 每账号并发上限（默认 5，见 /etc/openvpn/ce-limits.conf；0 = 不限制）
 client-connect ${LIMIT_SCRIPT}
-# 业务分类：面板往这个目录写 <CN> 文件，按客户端追加 push 路由（不影响其他客户端）
-client-config-dir /etc/openvpn/ccd
 ${auth_conf}
 
 server ${VPN_NET} ${VPN_NETMASK}
@@ -2290,6 +2322,13 @@ main() {
     auth)        load_state; [[ $# -ge 1 ]] || die "用法: auth on|off"
                  set_auth_mode "$1" ;;
     apply-routes) load_state; cmd_apply_routes ;;
+    set-split)   load_state; [[ $# -ge 1 ]] || die "用法: set-split all|china-direct|foreign"
+                 case "$1" in
+                   all|china-direct|foreign) ;;
+                   *) die "分流模式只能是 all / china-direct / foreign，收到: $1" ;;
+                 esac
+                 SPLIT_MODE="$1"; save_state; cmd_apply_routes
+                 log "分流模式已切到 ${SPLIT_MODE}（已在线的客户端需断开重连才会换路由）" ;;
     revoke)      load_state; [[ $# -ge 1 ]] || die "用法: revoke <名称>"; revoke_client "$1" ;;
     status)      cmd_status ;;
     diag)        load_state; cmd_diag ;;
