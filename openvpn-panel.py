@@ -671,7 +671,7 @@ def apply_split_routes(cfg):
     ok, out = _run_ce(cfg, ["apply-routes"], timeout=180)
     if not ok:
         return False, "规则已保存，但下发到服务端失败: " + out[-300:]
-    return True, "规则已生效，客户端不用重新下载配置"
+    return True, "规则已生效（服务端已重启一次，在线设备正在重连；客户端不用重新下载配置）"
 
 
 def load_cidr_list(path):
@@ -1471,6 +1471,39 @@ margin-bottom:6px;flex-wrap:wrap}
 color:var(--muted);white-space:nowrap;cursor:pointer;user-select:none}
 .check input{margin:0}
 .rolegrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.stack{background:#fbfcfd;border:1px solid var(--line);border-radius:12px;
+padding:16px 16px 6px;margin-bottom:16px}
+.stack .card{background:#fff;margin-bottom:10px;border-radius:8px}
+.shead{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin:0}
+.shead h2{margin:0;font-size:16px}
+.slead{color:var(--muted);font-size:13px;margin:6px 0 0}
+.comp{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:12px 0 4px;
+padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:12px}
+.comp .lab{color:var(--muted)}
+.comp a{color:var(--text);text-decoration:none;border-bottom:1px dashed #c3c9d1}
+.comp a:hover{color:var(--accent);border-color:var(--accent)}
+.comp a.dead{color:#9aa3ad;text-decoration:line-through;border-color:#dde1e6}
+.comp b{font-weight:600}
+.comp .tot{font-size:13px;font-weight:600}
+.comp .op{color:var(--muted)}
+.lyr{border-left:2px solid var(--line);padding-left:12px;margin:16px 0 0}
+.lyrhead{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin:0 0 8px}
+.lnum{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;
+border-radius:50%;background:#eef2ff;color:#4338ca;font-size:11px;font-weight:600;flex:0 0 auto}
+.lno{display:inline-block;margin-right:6px;padding:0 5px;border-radius:4px;background:#eef2ff;
+color:#4338ca;font-size:11px;font-weight:600;vertical-align:1px}
+.lyrhead b{font-size:13px}
+.ldesc{color:var(--muted);font-size:12px}
+.lchips{margin-left:auto;display:flex;gap:5px;flex-wrap:wrap}
+.chip{display:inline-block;padding:1px 7px;border-radius:20px;font-size:11px;
+background:#f1f3f5;color:var(--muted);white-space:nowrap}
+.chip.c1{background:#fef2f2;color:var(--danger)}
+.chip.c2{background:#fffbeb;color:var(--warn)}
+.chip.c3{background:#ecfdf3;color:var(--ok)}
+@media(max-width:620px){.lchips{margin-left:0}.lyr{padding-left:8px}
+.stack{padding:12px 10px 2px}.stack .card{padding:14px 12px}
+.stack td.act{width:auto;white-space:normal}}
+
 .guide{background:var(--card);border:1px solid var(--line);border-radius:10px;margin-bottom:16px}
 .guide summary{cursor:pointer;padding:12px 16px;font-size:13px;display:flex;align-items:center;
 gap:8px;flex-wrap:wrap;list-style:none}
@@ -1840,7 +1873,8 @@ def card_routes(cfg, probe=""):
   <h2>代理范围 <span class="tag">域名 / IP 自定义</span></h2>
   <div class="hint" style="margin:-6px 0 12px">
     OpenVPN 只能按 IP 分流，域名在保存时会解析成当前 IP。
-    规则由服务端下发，改完立即生效，<b>不需要重新下载客户端配置</b>。
+    规则由服务端下发，<b>客户端不用重新下载配置</b>；但保存会重算服务端配置并重启一次，
+    <b>所有在线设备会断开重连</b>——这一层改的是全局表，没有只影响一台设备的写法。
     CDN 站点的 IP 会变，隔一阵点一次「重新解析」即可。
   </div>
   {table}
@@ -2606,7 +2640,7 @@ def card_roles(cfg):
                      result, net_block, warn))
     return f"""
 <div class="card">
-  <h2>工作场景 <span class="tag">一键切换，当前在做什么</span></h2>
+  <h2><span class="lno">3a</span>工作场景 <span class="tag">按职业整包补国内站</span></h2>
   {model_banner(cfg)}
   <div class="hint" style="margin:-6px 0 12px">
     「网段分类」管国内大段整体直连到什么粗细；这里按<b>你现在做的事</b>，
@@ -2715,7 +2749,7 @@ def card_cats(cfg):
                       '第一次保存时会自动补上并重启一次服务端。</div>')
     return f"""
 <div class="card">
-  <h2>业务分类 <span class="tag">叠加在网段分类之上</span></h2>
+  <h2><span class="lno">3b</span>业务分类 <span class="tag">按行业整类指定</span></h2>
   {ready_hint}
   {model_banner(cfg)}
   <div class="hint" style="margin:-6px 0 12px">
@@ -3162,6 +3196,102 @@ def anchor(cid, block):
     return '<div id="%s">%s</div>' % (cid, block)
 
 
+def lchip(text, kind=""):
+    """层头上的小标签：说明作用范围或生效代价。"""
+    return '<span class="chip%s">%s</span>' % (
+        " " + kind if kind else "", html.escape(text))
+
+
+def layer(num, title, desc, chips, card, lid=""):
+    """一层 = 一条竖线 + 一个层头 + 原有的卡片。
+
+    卡片内部结构一个字符都不动，只在外面标清「第几层 / 管什么 / 影响谁 /
+    改完要付什么代价」，这样五张卡的关系在页面上直接可见。"""
+    i = ' id="%s"' % lid if lid else ""
+    return ('<div class="lyr"%s><div class="lyrhead"><span class="lnum">%s</span>'
+            '<b>%s</b><span class="ldesc">%s</span><span class="lchips">%s</span></div>'
+            '%s</div>'
+            % (i, num, title, desc, "".join(chips), card))
+
+
+def route_stack(cfg, probe=""):
+    """把路由模型 / 分流精度 / 业务分类 / 工作场景 / 代理范围合成一组。
+
+    这五张卡写的其实是同一张路由表，区别只在「写到哪一层」。平铺会让人以为
+    它们是五个并列开关，所以在这里加层号、作用范围、生效代价和一条实时合计。"""
+    mode = read_split_mode(cfg)
+    cn = mode == "china-direct"
+    maxp = read_route_max_prefix(cfg)
+    stats = push_profile_stats(cfg) or {}
+    base_cnt = ((stats.get(maxp) or {}).get("count", 0)) if cn else 0
+    data = load_cats(cfg)
+    cat_n = len(cat_push_lines(cfg, data.get("global") or {}, data)) if cn else 0
+    role_n = len(role_push_lines(cfg, data)) if cn else 0
+    route_n = sum(len(e.get("ips") or []) or 1 for e in (cfg.get("routes") or []))
+    own = sum(1 for v in (data.get("clients") or {}).values() if v)
+
+    if cn:
+        total = base_cnt + cat_n + role_n + route_n
+        parts = [("基础", base_cnt, "#g-precision", False),
+                 ("分类", cat_n, "#g-patch", False),
+                 ("场景", role_n, "#g-patch", False),
+                 ("单点", route_n, "#g-route", False)]
+    elif mode == "foreign":
+        fn = len(read_foreign_list(cfg))
+        total = fn + route_n
+        parts = [("境外清单", fn, "#g-model", False),
+                 ("分类", 0, "#g-patch", True),
+                 ("场景", 0, "#g-patch", True),
+                 ("单点", route_n, "#g-route", False)]
+    else:
+        total = route_n
+        parts = [("基础", 0, "#g-precision", True),
+                 ("分类", 0, "#g-patch", True),
+                 ("场景", 0, "#g-patch", True),
+                 ("单点", route_n, "#g-route", False)]
+
+    bits = []
+    for lab, n, href, dead in parts:
+        bits.append('<a href="%s"%s>%s <b>%d</b></a>'
+                    % (href, ' class="dead"' if dead else "", lab, n))
+    note = ""
+    if own:
+        note = ('<span class="lab">· 另有 %d 台设备单独设了业务分类，'
+                '按各自设置重算</span>' % own)
+    tail = "客户端只看到这一张表" if cn else "分类与场景只在「排除国内」下成立"
+    comp = ('<div class="comp"><span class="lab">最终下发</span>%s'
+            '<span class="op">=</span><span class="tot">%d 条</span>'
+            '<span class="lab">· %s</span>%s</div>'
+            % ('<span class="op">+</span>'.join(bits), total, tail, note))
+
+    head = ('<div class="stack">'
+            '<div class="shead"><h2>IP 走向 <span class="tag">五张卡叠成一张表</span></h2></div>'
+            '<div class="slead">不是五个独立开关：第 1 层定方向，第 2 层定粗细，'
+            '第 3 层在基础之上补更具体的段，第 4 层单点覆盖。'
+            '重叠时<b>网段更具体的那条胜出</b>，和设置顺序无关。</div>'
+            + comp)
+
+    l1 = layer(1, "根开关", "决定隧道是默认还是例外；下面三层都建在它之上",
+               [lchip("全体客户端"), lchip("保存后重启 · 全体断线", "c1")],
+               card_model(cfg), "g-model")
+    if cn:
+        c2 = [lchip("全体客户端"), lchip("保存后重启 · 全体断线", "c1")]
+        c3 = [lchip("按设备下发"), lchip("重连后生效", "c2"),
+              lchip("分类 +%d · 场景 +%d 条" % (cat_n, role_n))]
+    else:
+        c2 = [lchip("当前模型下不适用", "c2")]
+        c3 = [lchip("当前模型下不适用", "c2")]
+    l2 = layer(2, "基础粗细", "国内段整体裁到多粗；越粗，第 3 层要补的差集越多",
+               c2, card_precision(cfg), "g-precision")
+    l3 = layer(3, "叠加补丁", "在基础之上补更具体的段，两组可同时开",
+               c3, card_roles(cfg) + card_cats(cfg), "g-patch")
+    l4 = layer(4, "单点覆盖", "单个目标直接定方向，最具体者胜；改这里代价最大",
+               [lchip("全体客户端"), lchip("保存后重算并重启", "c1"),
+                lchip("当前 %d 条" % route_n)],
+               card_routes(cfg, probe), "g-route")
+    return head + l1 + l2 + l3 + l4 + "</div>"
+
+
 def card_guide():
     """面板有十四张卡，按使用目的分流，避免一进来就面对全部选项。"""
     items = [
@@ -3170,7 +3300,7 @@ def card_guide():
         ("/lab", "某个网站打不开",
          "去实验台看它被判成「走 VPN」还是「直连」，先定位再改。"),
         ("#g-route", "想给某个站单独指定",
-         "在「代理范围」加一条，立即生效，不用重新下载配置。"),
+         "在「代理范围」加一条。保存会重启一次，所有在线设备断开重连。"),
         ("#g-model", "一大批境外站都不行",
          "才需要考虑换路由模型。每切一次，所有在线设备都会断开。"),
     ]
@@ -3206,12 +3336,8 @@ def dashboard(cfg, msg="", err="", warn="", probe=""):
             + card_online(cfg, online)
             + card_services(cfg)
             + card_mode(cfg)
-            + anchor("g-model", card_model(cfg))
-            + card_precision(cfg)
-            + card_roles(cfg)
-            + card_cats(cfg)
+            + route_stack(cfg, probe)
             + card_limits(cfg, online)
-            + anchor("g-route", card_routes(cfg, probe))
             + card_whitelist(cfg, domains)
             + card_security(cfg, plaintext)
             + card_summary(cfg, domains))
