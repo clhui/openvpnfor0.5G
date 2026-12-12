@@ -1471,6 +1471,23 @@ margin-bottom:6px;flex-wrap:wrap}
 color:var(--muted);white-space:nowrap;cursor:pointer;user-select:none}
 .check input{margin:0}
 .rolegrid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.guide{background:var(--card);border:1px solid var(--line);border-radius:10px;margin-bottom:16px}
+.guide summary{cursor:pointer;padding:12px 16px;font-size:13px;display:flex;align-items:center;
+gap:8px;flex-wrap:wrap;list-style:none}
+.guide summary::-webkit-details-marker{display:none}
+.guide summary::before{content:"▸";color:var(--muted);font-size:11px;line-height:1}
+.guide[open] summary::before{content:"▾"}
+.guide summary b{font-weight:600}
+.guide summary span{color:var(--muted)}
+.gbody{padding:0 16px 16px}
+.ggrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.ggrid a{display:block;padding:10px 12px;border:1px solid var(--line);border-radius:8px;
+text-decoration:none;color:var(--text);background:#fafbfc}
+.ggrid a:hover{border-color:var(--accent);background:#f5f8ff}
+.ggrid b{display:block;font-size:13px;font-weight:600}
+.ggrid span{display:block;font-size:12px;color:var(--muted);margin-top:3px;line-height:1.5}
+[id^="g-"]{scroll-margin-top:14px}
+@media(max-width:620px){.ggrid{grid-template-columns:1fr}}
 .rolegrid button{width:100%}
 @media(max-width:620px){.rolegrid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;
@@ -3125,6 +3142,35 @@ def card_summary(cfg, domains):
 """
 
 
+def anchor(cid, block):
+    """给卡片套一个可跳转的锚点。只加一层透明 div，不动卡片自身结构。"""
+    return '<div id="%s">%s</div>' % (cid, block)
+
+
+def card_guide():
+    """面板有十四张卡，按使用目的分流，避免一进来就面对全部选项。"""
+    items = [
+        ("#g-basic", "我只是想正常联网",
+         "已经配好了，这一页不用改任何东西。要加设备或重下配置才来第一张卡。"),
+        ("/lab", "某个网站打不开",
+         "去实验台看它被判成「走 VPN」还是「直连」，先定位再改。"),
+        ("#g-route", "想给某个站单独指定",
+         "在「代理范围」加一条，立即生效，不用重新下载配置。"),
+        ("#g-model", "一大批境外站都不行",
+         "才需要考虑换路由模型。每切一次，所有在线设备都会断开。"),
+    ]
+    cells = "".join('<a href="%s"><b>%s</b><span>%s</span></a>' % (h, t, d)
+                    for h, t, d in items)
+    return """
+<div class="guide">
+  <details open>
+    <summary><b>先看这里</b><span>按你的目的选一条，直接跳到对应位置</span></summary>
+    <div class="gbody"><div class="ggrid">%s</div></div>
+  </details>
+</div>
+""" % cells
+
+
 def dashboard(cfg, msg="", err="", warn="", probe=""):
     clients = list_clients(cfg)
     domains = read_whitelist(cfg)
@@ -3140,16 +3186,17 @@ def dashboard(cfg, msg="", err="", warn="", probe=""):
         banner += '<div class="msg warn">%s</div>' % html.escape(warn)
 
     body = (banner
-            + card_clients(cfg, clients)
+            + card_guide()
+            + anchor("g-basic", card_clients(cfg, clients))
             + card_online(cfg, online)
             + card_services(cfg)
             + card_mode(cfg)
-            + card_model(cfg)
+            + anchor("g-model", card_model(cfg))
             + card_precision(cfg)
             + card_roles(cfg)
             + card_cats(cfg)
             + card_limits(cfg, online)
-            + card_routes(cfg, probe)
+            + anchor("g-route", card_routes(cfg, probe))
             + card_whitelist(cfg, domains)
             + card_security(cfg, plaintext)
             + card_summary(cfg, domains))
