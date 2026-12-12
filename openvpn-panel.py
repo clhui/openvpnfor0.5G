@@ -2561,7 +2561,7 @@ def card_roles(cfg):
         if err.get("failed"):
             extra += ' <span class="tag off">%d 个域名解析失败</span>' % len(err["failed"])
         if err.get("unknown"):
-            extra += ' <span class="tag">跳过 %d 个海外 IP</span>' % err["unknown"]
+            extra += unknown_label(cfg, err["unknown"])
         if st["need"]:
             result = ('<div class="msg warn" style="margin:10px 0 0">'
                       '有 <b>%d 条</b>网段不在当前基础里（%s），已补成强制直连。'
@@ -2622,6 +2622,21 @@ def card_roles(cfg):
 """
 
 
+def unknown_label(cfg, n):
+    """「解析到海外 IP」的说明文案。
+
+    在排除国内 / 全走隧道下，这些 IP 本来就落在默认隧道里，写成「跳过」会让人
+    以为没处理、可能不通。只有 foreign 模型下清单外的 IP 才是真直连，那时不能
+    跟着说「走 VPN」。"""
+    if not n:
+        return ""
+    if read_split_mode(cfg) == "foreign":
+        return (' <span class="tag" title="这些 IP 不在国内段表里，也不在境外网段清单里，'
+                '当前模型下走直连">%d 个海外 IP 直连</span>' % n)
+    return (' <span class="tag" title="这些 IP 不在国内段表里，因此不会为它们生成直连路由；'
+            '当前模型下默认走隧道">%d 个海外 IP 走 VPN</span>' % n)
+
+
 def card_cats(cfg):
     data = load_cats(cfg)
     bases = base_nets(cfg)
@@ -2650,7 +2665,7 @@ def card_cats(cfg):
         if err.get("failed"):
             when += ' <span class="tag off">%d 个域名解析失败</span>' % len(err["failed"])
         if err.get("unknown"):
-            when += ' <span class="tag">跳过 %d 个海外 IP</span>' % err["unknown"]
+            when += unknown_label(cfg, err["unknown"])
         opts = ""
         cur = data["global"].get(cid, "follow")
         for val, label in CAT_MODES:
