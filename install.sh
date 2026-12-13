@@ -31,6 +31,8 @@ IS_FRESH_INSTALL=false
 VERSION_SET=false
 FORCE=false
 SETUP_FIREWALL=false
+AUTO_FIX_LICENSE=true
+AS_LICENSE_KEY=""
 
 # ---------------------------------------------------------------------------
 # 基础工具函数
@@ -48,6 +50,9 @@ usage() {
   -f, --force   即使已是指定版本也强制重装
   --firewall    系统无活动防火墙时，自动安装并启用 ufw/firewalld 并放行端口
                 （默认不启用，避免把自己锁在门外）
+  --license KEY 安装时直接激活订阅 key（原样透传给官方安装脚本）
+  --no-license-fix
+                授权为 0 时不自动移除订阅（默认会自动回落到免费 2 连接）
   -h, --help    显示本帮助
 
 环境变量:
@@ -78,6 +83,14 @@ parse_args() {
         ;;
       --firewall)
         SETUP_FIREWALL=true
+        ;;
+      --no-license-fix)
+        AUTO_FIX_LICENSE=false
+        ;;
+      --license)
+        shift
+        AS_LICENSE_KEY="${1:-}"
+        [[ -n "$AS_LICENSE_KEY" ]] || die "--license 后面需要跟一个激活 key"
         ;;
       -h|--help)
         usage
@@ -498,7 +511,13 @@ install_as() {
   log "安装脚本已下载至 ${installer} ($(du -h "$installer" | awk '{print $1}'))"
 
   local rc=0
-  bash "$installer" --yes --as-version "$TARGET_AS_VERSION" || rc=$?
+  # 官方脚本支持 --license KEY：有订阅的人不必装完再进网页激活
+  local installer_args=(--yes --as-version "$TARGET_AS_VERSION")
+  if [[ -n "$AS_LICENSE_KEY" ]]; then
+    installer_args+=(--license "$AS_LICENSE_KEY")
+    log "已附带订阅 key（长度 ${#AS_LICENSE_KEY}），安装时一并激活。"
+  fi
+  bash "$installer" "${installer_args[@]}" || rc=$?
   rm -f "$installer"
 
   if [[ $rc -ne 0 ]]; then
@@ -542,30 +561,140 @@ ensure_udp_daemon() {
   return 1
 }
 
-# 检查许可证可用连接数；0 表示客户端连接会被直接拒绝
+# 读取 LicUsage 的配额数字；读不到时输出空
+license_limit() {
+  local sacli="${AS_HOME}/scripts/sacli" usage
+  usage=$("$sacli" LicUsage 2>/dev/null | tr -d ' \n' || true)
+  printf '%s' "$usage" | sed -n 's/.*,\([0-9][0-9]*\).*/\1/p' || true
+}
+
+# 解析 sacli SubscriptionStatus（Python dict 字面量），输出 KEY=VALUE 行
+# 没有订阅记录时输出为空并返回 1
+license_probe() {
+  local sacli="${AS_HOME}/scripts/sacli" raw
+  [[ -x "$sacli" ]] || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+
+  raw=$("$sacli" SubscriptionStatus 2>/dev/null || true)
+  [[ -n "$raw" ]] || return 1
+
+  printf '%s\n' "$raw" | python3 -c '
+import ast, sys
+
+raw = sys.stdin.read().strip()
+if not raw:
+    sys.exit(1)
+try:
+    info = ast.literal_eval(raw)
+except (ValueError, SyntaxError):
+    sys.exit(1)
+if not isinstance(info, dict) or not info:
+    sys.exit(1)
+
+for key in ("name", "state", "cc_limit", "max_cc", "total_cc",
+            "fallback_cc", "updates_failed", "error"):
+    val = info.get(key)
+    if isinstance(val, bool):
+        val = "true" if val else "false"
+    print("%s=%s" % (key, "" if val is None else val))
+' 2>/dev/null | tr -d '\r'
+}
+
+# 移除 zero-connections 占位订阅，回落到未授权状态（免费 2 个连接）
+fix_zero_license() {
+  local sacli="${AS_HOME}/scripts/sacli" limit
+
+  log "检测到零连接占位授权（Linux zero connections），自动回落到免费 2 连接..."
+  if ! "$sacli" --method DELETE --url 'api/license/subscription' --value '' apicall >/dev/null 2>&1; then
+    warn "移除零连接订阅失败，手动执行："
+    warn "  ${sacli} --method DELETE --url 'api/license/subscription' --value '' apicall"
+    warn "  ${sacli} start"
+    return 1
+  fi
+
+  # 让 daemon 重新读取授权，否则内存里仍是 0 个座位
+  "$sacli" start >/dev/null 2>&1 || warn "sacli start 返回非 0，稍后校验会再确认一次。"
+
+  limit=$(license_limit)
+  if [[ -n "$limit" ]] && [[ "$limit" -gt 0 ]]; then
+    log "✅ 已回落免费额度：可用连接 ${limit}"
+    return 0
+  fi
+
+  warn "移除后配额仍为 ${limit:-未知}，请手动执行 ${sacli} LicUsage 确认。"
+  return 1
+}
+
+# 检查授权；配额为 0 时自动移除 zero-connections 占位订阅
 check_license() {
   local sacli="${AS_HOME}/scripts/sacli"
   [[ -x "$sacli" ]] || return 0
 
-  local usage limit
-  usage=$("$sacli" LicUsage 2>/dev/null | tr -d ' \n' || true)
-  limit=$(printf '%s' "$usage" | sed -n 's/.*,\([0-9][0-9]*\).*/\1/p' || true)
+  local probe name="" state="" cc="" limit name_lc
+  probe=$(license_probe || true)
+  if [[ -n "$probe" ]]; then
+    while IFS='=' read -r k v; do
+      case "$k" in
+        name)     name="$v" ;;
+        state)    state="$v" ;;
+        cc_limit) cc="$v" ;;
+      esac
+    done <<< "$probe"
+  fi
 
+  # 只有“挂了一条 0 座位的订阅”才走自动修复；未授权状态（无订阅）由下面的 LicUsage 判断
+  if [[ -n "$name" ]] && [[ "$cc" == "0" ]]; then
+    warn "授权配额为 0：name='${name}' state='${state}'"
+    name_lc=$(printf '%s' "$name" | tr 'A-Z' 'a-z')
+
+    if [[ "$AUTO_FIX_LICENSE" != true ]]; then
+      warn "  已指定 --no-license-fix，跳过自动修复。手动回落到免费额度："
+      warn "    ${sacli} --method DELETE --url 'api/license/subscription' --value '' apicall"
+      warn "    ${sacli} start"
+      return 1
+    fi
+
+    case "$name_lc" in
+      *zero*connection*)
+        fix_zero_license && return 0
+        return 1
+        ;;
+    esac
+
+    warn "  这条订阅不是 'zero connections' 占位授权，没有自动删除。"
+    warn "  请到后台 Configuration → Activation 确认这条订阅的归属后再处理。"
+    return 1
+  fi
+
+  limit=$(license_limit)
   if [[ -z "$limit" ]]; then
     warn "无法读取许可证状态，跳过检查。"
     return 0
   fi
 
   if [[ "$limit" -eq 0 ]]; then
-    warn "许可证允许的连接数为 0，客户端连接会被拒绝（AUTH_FAILED: license failure）！"
-    warn "  常见原因：激活了 'zero connections' 类型的密钥。"
+    warn "许可证允许的连接数为 0，客户端连接会被拒绝（AUTH_FAILED: license failure）。"
     warn "  回落到免费额度(2 个连接)可执行:"
-    warn "    ${sacli} DeactivateSubscription"
+    warn "    ${sacli} --method DELETE --url 'api/license/subscription' --value '' apicall"
+    warn "    ${sacli} start"
     return 1
   fi
 
-  log "✅ 许可证可用连接数: ${limit}"
+  if [[ -n "$name" ]]; then
+    log "✅ 可用连接数: ${limit}（订阅: ${name} / ${state}）"
+  else
+    log "✅ 可用连接数: ${limit}（未授权免费额度）"
+  fi
   return 0
+}
+
+# 列出正在监听的 943/443/1194
+detect_listeners() {
+  if command -v ss >/dev/null 2>&1; then
+    ss -lntu 2>/dev/null | awk 'NR>1 {print $5}' | grep -oE ':(943|443|1194)$' | sort -u | tr '\n' ' '
+  elif command -v netstat >/dev/null 2>&1; then
+    netstat -lntu 2>/dev/null | awk 'NR>2 {print $4}' | grep -oE ':(943|443|1194)$' | sort -u | tr '\n' ' '
+  fi
 }
 
 verify_deployment() {
@@ -581,12 +710,17 @@ verify_deployment() {
   # 先确认 UDP 配置已持久化（可能触发一次重启），再做端口检查
   ensure_udp_daemon || ok=false
 
-  local listeners=""
-  if command -v ss >/dev/null 2>&1; then
-    listeners=$(ss -lntu 2>/dev/null | awk '{print $5}' | grep -oE ':(943|443|1194)$' | sort -u | tr '\n' ' ')
-  elif command -v netstat >/dev/null 2>&1; then
-    listeners=$(netstat -lntu 2>/dev/null | awk '{print $4}' | grep -oE ':(943|443|1194)$' | sort -u | tr '\n' ' ')
-  fi
+  # 服务可能刚被上面的 ensure_udp_daemon 重启，给最多 8 秒启动时间再判定
+  local listeners="" i
+  for i in 1 2 3 4 5; do
+    listeners=$(detect_listeners)
+    if [[ "$listeners" == *":943"* ]] && [[ "$listeners" == *":1194"* ]]; then
+      break
+    fi
+    if [[ "$i" -lt 5 ]]; then
+      sleep 2
+    fi
+  done
 
   if [[ -n "$listeners" ]]; then
     log "✅ 已监听端口: ${listeners}"
@@ -647,9 +781,16 @@ extract_credentials() {
 }
 
 show_result() {
+  local verified="${1:-true}"
+
   echo ""
   echo "----------------------------------------------------------------------"
-  echo "OpenVPN Access Server ${TARGET_AS_VERSION} 部署/切换完成，版本已锁定。"
+  if [[ "$verified" == true ]]; then
+    echo "OpenVPN Access Server ${TARGET_AS_VERSION} 部署/切换完成，版本已锁定。"
+  else
+    echo "OpenVPN Access Server ${TARGET_AS_VERSION} 已安装，但校验没有全部通过。"
+    echo "请先处理上面 ⚠️ 列出的问题再连接客户端；本脚本退出码为 2。"
+  fi
   echo "----------------------------------------------------------------------"
 
   if [[ "$IS_FRESH_INSTALL" == true ]]; then
@@ -727,9 +868,13 @@ main() {
 
   # 5. 校验
   echo "步骤 5/5: 校验部署结果..."
-  verify_deployment || true
+  local verified=true
+  verify_deployment || verified=false
 
-  show_result
+  show_result "$verified"
+
+  # 校验没过就不要对外报成功，脚本退出码要能反映真实结果
+  [[ "$verified" == true ]] || exit 2
 }
 
 main "$@"

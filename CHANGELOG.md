@@ -7,6 +7,45 @@
 
 ---
 
+## 2026-12-13
+
+### 修复：装完授权为 0 时自动回落到免费 2 连接
+
+在 Vultr 这类环境全新装 Access Server，授权服务器可能直接下发一条名为 `Linux zero connections`
+的占位订阅（`cc_limit=0`、`state=SUBSCRIPTION_OK`）。服务、端口、账号全部正常，唯独客户端一连就被拒：
+
+```
+LICENSE: Access Server license failure: Connection exceeds currently allocated connection to this server (0)
+```
+
+原脚本只打一行警告，还建议执行 `sacli DeactivateSubscription`——这个子命令在 3.x 里并不存在，
+照着敲只会得到 unknown command。实测有效的做法是删掉这条占位订阅，让 AS 回落到未授权状态
+（免费 2 连接）。
+
+- 新增 `license_probe()`：用 `ast.literal_eval` 解析 `sacli SubscriptionStatus` 的 Python dict
+  输出（不是合法 JSON，不能用 jq），取 name / state / cc_limit
+- 新增 `fix_zero_license()`：name 命中 `zero*connection*` 且 `cc_limit=0` 时，自动执行
+  `sacli --method DELETE --url 'api/license/subscription' --value '' apicall`，再 `sacli start`
+  让 daemon 重读授权，最后用 `LicUsage` 确认已回落到 2 连接
+- 只删「零连接占位授权」。其他 0 座位订阅（例如名额被别的服务器占掉的付费订阅）只报警、不动手，
+  提示去 `Configuration → Activation` 确认归属
+- 新增 `--no-license-fix`：不想让安装脚本碰授权时使用
+- 新增 `--license KEY`：透传给官方安装脚本，有订阅的人装完即激活，不必再进网页
+- 修掉提示里那个不存在的 `DeactivateSubscription`
+
+### 修复：校验没过时不再谎报「部署完成」
+
+`verify_deployment || true` 加无条件 `show_result`，导致授权为 0、1194 没监听时也照样输出
+「部署/切换完成」，`curl | bash` 的退出码恒为 0。现在未通过会明确写「已安装，但校验没有全部通过」，
+退出码 2。
+
+### 修复：端口校验的假警报
+
+`ensure_udp_daemon` 可能重启服务，紧接着查端口会误报「未监听」。改为最多 5 次、间隔 2 秒重试；
+`ss` / `netstat` 的取列逻辑收进 `detect_listeners()`，不再两处硬编码列号。
+
+---
+
 ## 2026-12-12
 
 ### 变更：五张路由卡合成一组，层号与生效代价直接写在页面上
