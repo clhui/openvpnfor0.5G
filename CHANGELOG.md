@@ -44,6 +44,24 @@ LICENSE: Access Server license failure: Connection exceeds currently allocated c
 `ensure_udp_daemon` 可能重启服务，紧接着查端口会误报「未监听」。改为最多 5 次、间隔 2 秒重试；
 `ss` / `netstat` 的取列逻辑收进 `detect_listeners()`，不再两处硬编码列号。
 
+### 修复：启用防火墙后客户端「连上但没网」
+
+`ufw --force enable` 会 flush iptables，把 Access Server 启动时写入的 MASQUERADE 一并清掉；而 ufw
+默认 `deny (routed)`，转发同样被挡。结果是客户端认证通过、拿到 172.27.x.x、PUSH_REPLY 完全正常，
+但一个包都出不去——浏览器全部超时，表现就像「连上了却没网」。
+
+- 新增 `ensure_vpn_forwarding()`：把 `DEFAULT_FORWARD_POLICY` 改成 `ACCEPT`，并在 `before.rules`
+  顶部写入 `*nat` 段（MASQUERADE 按 `ip route` 里实际的 `as0t*` 网段生成）；firewalld 走 `--add-masquerade`
+- 新增 `dedupe_nat()`：`ufw reload` 对 `*nat` 段是追加而非替换，多跑几次会堆出一串重复规则，这里收敛成一条
+- 只有确实改过配置时才 `ufw reload`，避免每次安装都多堆两条 NAT
+- `enable_ufw`、`enable_firewalld`、`open_required_ports` 三处都会调用，**已经开着的 ufw 也会被补齐**
+  （这正是线上踩到的那种情况：先装 AS、后开 ufw）
+- `verify_deployment` 增加「防火墙开着但 NAT 缺失」的判定，命中即视为未通过，不再打印「部署完成」
+- `check.sh` 补三条静态检查，防止这段逻辑被误删
+
+验证：连续执行两次 `ensure_vpn_forwarding`，`POSTROUTING` 的 MASQUERADE 从 8 条收敛到 2 条并保持不变，
+返回码均为 0，`before.rules` 里始终只有一份 `*nat` 段。
+
 ---
 
 ## 2026-12-12

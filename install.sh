@@ -343,6 +343,111 @@ detect_ssh_port() {
   printf '%s\n' "${p:-22}"
 }
 
+# ---------------------------------------------------------------------------
+# 转发与 NAT：Access Server 的客户端要出网，必须同时满足
+#   1) 内核 ip_forward=1    2) FORWARD 放行    3) 出口方向 MASQUERADE
+# ufw --force enable 会 flush 掉 AS 启动时自己写进 iptables 的 MASQUERADE，
+# 而 ufw 默认 forward 是 DROP —— 只放行端口的话，客户端会「连上但完全没网」。
+# ---------------------------------------------------------------------------
+as_tun_subnets() {
+  local s
+  s=$(ip -4 route show 2>/dev/null | awk '/dev as0t/{print $1}' | sort -u | tr '\n' ' ')
+  [[ -z "$s" ]] && s="172.27.224.0/21 172.27.232.0/21"
+  printf '%s' "$s"
+}
+
+nat_ready() {
+  local subnets s
+  subnets=$(as_tun_subnets)
+  for s in $subnets; do
+    iptables -t nat -S POSTROUTING 2>/dev/null | grep -q -- "-s ${s} .*MASQUERADE" || return 1
+  done
+  return 0
+}
+
+# ufw reload 是「追加」而不是「替换」*nat 段，多跑几次就会堆一串重复规则。
+# 这里把同一网段的多余 MASQUERADE 删掉，只留一条。
+dedupe_nat() {
+  local iface s n
+  iface=$(ip route 2>/dev/null | awk '/^default/{print $5; exit}')
+  [[ -z "$iface" ]] && return 0
+  for s in $(as_tun_subnets); do
+    n=$(iptables -t nat -S POSTROUTING 2>/dev/null | grep -c -- "-s ${s} .*MASQUERADE")
+    while [[ "${n:-0}" -gt 1 ]]; do
+      iptables -t nat -D POSTROUTING -s "$s" -o "$iface" -j MASQUERADE 2>/dev/null || break
+      n=$((n - 1))
+    done
+  done
+  return 0
+}
+
+firewall_active() {
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+    return 0
+  fi
+  systemctl is-active --quiet firewalld 2>/dev/null && return 0
+  return 1
+}
+
+# 在 ufw/firewalld 下放开转发并补上 NAT，可重复执行
+ensure_vpn_forwarding() {
+  local subnets iface s
+  subnets=$(as_tun_subnets)
+  iface=$(ip route 2>/dev/null | awk '/^default/{print $5; exit}')
+  if [[ -z "$iface" ]]; then
+    warn "未找到默认出口网卡，无法配置 NAT。"
+    return 1
+  fi
+
+  if command -v ufw >/dev/null 2>&1; then
+    local changed=false
+    if [[ -f /etc/default/ufw ]] && ! grep -q '^DEFAULT_FORWARD_POLICY="ACCEPT"' /etc/default/ufw; then
+      cp -a /etc/default/ufw "/etc/default/ufw.bak.$$" 2>/dev/null || true
+      sed -i 's/^DEFAULT_FORWARD_POLICY=.*/DEFAULT_FORWARD_POLICY="ACCEPT"/' /etc/default/ufw
+      log "  已放开 ufw 转发（DEFAULT_FORWARD_POLICY=ACCEPT）"
+      changed=true
+    fi
+
+    if [[ -f /etc/ufw/before.rules ]] && ! grep -q 'OPENVPN_AS_NAT' /etc/ufw/before.rules; then
+      cp -a /etc/ufw/before.rules "/etc/ufw/before.rules.bak.$$" 2>/dev/null || true
+      {
+        echo '# OPENVPN_AS_NAT: 客户端出网所需 NAT（ufw 会 flush iptables，只能写在这里）'
+        echo '*nat'
+        echo ':POSTROUTING ACCEPT [0:0]'
+        for s in $subnets; do
+          echo "-A POSTROUTING -s ${s} -o ${iface} -j MASQUERADE"
+        done
+        echo 'COMMIT'
+        echo ''
+        cat /etc/ufw/before.rules
+      } > /etc/ufw/before.rules.new
+      mv /etc/ufw/before.rules.new /etc/ufw/before.rules
+      chmod 640 /etc/ufw/before.rules 2>/dev/null || true
+      log "  已写入 MASQUERADE 规则: ${subnets}-> ${iface}"
+      changed=true
+    fi
+
+    # reload 会把 *nat 段再追加一遍，只在确实改过配置时才 reload
+    if [[ "$changed" == true ]] && ufw status 2>/dev/null | grep -qi "Status: active"; then
+      ufw reload >/dev/null 2>&1 || true
+    fi
+    dedupe_nat
+  fi
+
+  if systemctl is-active --quiet firewalld 2>/dev/null; then
+    firewall-cmd --permanent --add-masquerade >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
+    log "  已在 firewalld 开启 masquerade"
+  fi
+
+  if nat_ready; then
+    log "  NAT 就绪: ${subnets}-> ${iface}"
+    return 0
+  fi
+  warn "未确认到 MASQUERADE 规则，客户端可能「能连上但打不开网页」。"
+  return 1
+}
+
 # 安装并启用 ufw（仅 Debian/Ubuntu）
 enable_ufw() {
   if ! command -v ufw >/dev/null 2>&1; then
@@ -369,7 +474,11 @@ enable_ufw() {
 
   ufw default deny incoming >/dev/null 2>&1
   ufw default allow outgoing >/dev/null 2>&1
+
+  # flush 之前先把转发与 NAT 备好，再 enable，避免客户端只能连不能上
+  ensure_vpn_forwarding || true
   ufw --force enable >/dev/null 2>&1
+  ensure_vpn_forwarding || true
 
   log "  ufw 已启用，当前规则:"
   ufw status 2>/dev/null | sed 's/^/    /'
@@ -399,6 +508,8 @@ enable_firewalld() {
   firewall-cmd --permanent --add-port=943/tcp --add-port=443/tcp --add-port=1194/udp >/dev/null 2>&1
   firewall-cmd --reload >/dev/null 2>&1
 
+  ensure_vpn_forwarding || true
+
   log "  firewalld 已启用，放行: ${ssh_port}/tcp, 943/tcp, 443/tcp, 1194/udp"
   return 0
 }
@@ -424,6 +535,8 @@ open_required_ports() {
 
   if [[ "$handled" == true ]]; then
     log "端口放行完成: 943/tcp, 443/tcp, 1194/udp"
+    # 防火墙已存在时，AS 的 MASQUERADE 可能早被它 flush 掉了，这里补齐
+    ensure_vpn_forwarding || true
     return 0
   fi
 
@@ -735,6 +848,17 @@ verify_deployment() {
   fi
 
   check_license || ok=false
+
+  # 防火墙开着但转发/NAT 没放开，客户端能连上却完全没网
+  if firewall_active; then
+    if ensure_vpn_forwarding; then
+      log "✅ 防火墙转发与 NAT 正常（客户端可出网）"
+    else
+      warn "防火墙已启用，但转发/NAT 未就绪：客户端会「连上却打不开网页」。"
+      warn "  手动修复: DEFAULT_FORWARD_POLICY=\"ACCEPT\" + before.rules 里加 MASQUERADE"
+      ok=false
+    fi
+  fi
 
   [[ "$ok" == true ]]
 }

@@ -36,6 +36,10 @@ check_grep 'status .*openvpn-status.log'  openvpn-ce.sh   "status 文件（面�
 check_grep 'push "route'                  openvpn-ce.sh   "路由走服务端 push"
 check_grep 'os.chown'                     openvpn-ce.sh   "认证脚本降权后仍能写用户表"
 check_grep 'HEADER,CLIENT_LIST\|CLIENT_LIST,' openvpn-panel.py "状态解析兼容 2/3 版格式"
+# 防火墙这段踩过大坑：只放行端口不放开转发，客户端「连上但没网」
+check_grep 'DEFAULT_FORWARD_POLICY'       install.sh      "启用 ufw 时必须放开转发"
+check_grep 'OPENVPN_AS_NAT'               install.sh      "必须写入 MASQUERADE 规则"
+check_grep 'ensure_vpn_forwarding'        install.sh      "校验阶段要复查转发/NAT"
 
 echo
 if [[ $fail -eq 0 ]]; then
