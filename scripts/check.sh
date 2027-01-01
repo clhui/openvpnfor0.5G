@@ -57,6 +57,9 @@ check_grep 'def send_package_file'        openvpn-panel.py "安装包流式发�
 check_grep 'path == "/get"'               openvpn-panel.py "公开客户端软件下载页 /get"
 check_grep 'path.startswith("/pkg/")'     openvpn-panel.py "安装包下载路由 /pkg/<平台>"
 check_grep 'validate_package_file'        openvpn-panel.py "安装包魔数/体积校验（防把 HTML 错误页存成包）"
+# 跨境丢包下浏览器单线程慢：网页内多线程加速下载（fetch + Range + Blob 拼装）
+check_grep 'FAST_PKG_JS'                   openvpn-panel.py "网页内多线程加速下载脚本"
+check_grep 'fastPkgDownload'               openvpn-panel.py "客户端卡片带加速下载按钮"
 
 echo
 if [[ $fail -eq 0 ]]; then

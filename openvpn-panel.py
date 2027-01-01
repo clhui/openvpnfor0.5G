@@ -2014,6 +2014,173 @@ def _pkg_fetch_form_btn(key, label, cls=""):
             '<button class="%s">%s</button></form>') % (html.escape(key), cls, html.escape(label))
 
 
+# 网页内多线程加速下载（同源 fetch + HTTP Range，无需安装任何工具，PC 和安卓手机浏览器通用）
+# 原理：跨境线路丢包导致浏览器默认的单 TCP 流拥塞窗口崩塌（实测只剩 ~35KB/s），
+# 页面 JS 并发拉取 512KB 分段（卡死 12s 自动中止重试），全部到齐后在浏览器内拼装 Blob 触发保存。
+FAST_PKG_JS = r"""<script>
+(function(){
+  if (window.__fastPkgInit) return;
+  window.__fastPkgInit = true;
+  var STATES = {};
+  window.fastPkgDownload = function(key, filename) {
+    var btn = document.getElementById('fastbtn-' + key);
+    var box = document.getElementById('fastprog-' + key);
+    var bar = document.getElementById('fastbar-' + key);
+    var txt = document.getElementById('fasttxt-' + key);
+    var url = '/pkg/' + key;
+    if (STATES[key] && STATES[key].running) {
+      STATES[key].cancelled = true;
+      txt.textContent = '正在取消...';
+      return;
+    }
+    var st = { running: true, cancelled: false, ctrls: [] };
+    STATES[key] = st;
+    btn.textContent = '点击取消下载';
+    box.style.display = 'block';
+    bar.value = 0;
+    txt.textContent = '正在连接服务器获取文件信息...';
+
+    var CHUNK = 512 * 1024;
+    var WORKERS = 8;
+    var REQ_TIMEOUT = 12000;
+    var MAX_RETRY = 25;
+
+    function sleep(ms) { return new Promise(function(res){ setTimeout(res, ms); }); }
+
+    function fetchOnce(s, e, timeoutMs) {
+      var ctrl = new AbortController();
+      st.ctrls.push(ctrl);
+      var timer = setTimeout(function(){ try { ctrl.abort(); } catch(e){} }, timeoutMs);
+      return fetch(url, { headers: { Range: 'bytes=' + s + '-' + e }, cache: 'no-store', signal: ctrl.signal })
+        .then(function(r){
+          clearTimeout(timer);
+          return r;
+        }, function(err){
+          clearTimeout(timer);
+          throw err;
+        });
+    }
+
+    function fetchRange(s, e) {
+      var attempt = 0;
+      function tryOne() {
+        attempt++;
+        if (st.cancelled) return Promise.reject(new Error('已取消'));
+        return fetchOnce(s, e, REQ_TIMEOUT).then(function(r){
+          if (r.status === 200) { window.location.href = url; return Promise.reject(new Error('已跳转普通下载')); }
+          if (r.status !== 206) throw new Error('HTTP ' + r.status);
+          return r.arrayBuffer();
+        }).then(function(ab){
+          if (!ab || ab.byteLength !== e - s + 1) throw new Error('分段长度不符');
+          return new Uint8Array(ab);
+        }).catch(function(err){
+          if (st.cancelled || attempt >= MAX_RETRY) throw err;
+          return sleep(Math.min(2000, 200 * attempt)).then(tryOne);
+        });
+      }
+      return tryOne();
+    }
+
+    function getTotal() {
+      var attempt = 0;
+      function tryOne() {
+        attempt++;
+        if (st.cancelled) return Promise.reject(new Error('已取消'));
+        return fetchOnce(0, 0, 10000).then(function(r){
+          var cr = r.headers.get('Content-Range') || '';
+          if (r.status === 200) { window.location.href = url; throw new Error('已跳转普通下载'); }
+          if (r.status === 206 && cr.indexOf('/') >= 0) {
+            var t = parseInt(cr.split('/')[1], 10);
+            if (t > 0) return t;
+          }
+          throw new Error('bad content-range');
+        }).catch(function(err){
+          if (st.cancelled || attempt >= 15) throw err;
+          return sleep(600).then(tryOne);
+        });
+      }
+      return tryOne();
+    }
+
+    getTotal().then(function(total){
+      var nChunks = Math.ceil(total / CHUNK);
+      var chunks = new Array(nChunks);
+      var idxs = [];
+      for (var i = nChunks - 1; i >= 0; i--) idxs.push(i); // pop() 顺序取 0,1,2...
+      var doneBytes = 0;
+      var lastT = Date.now(), lastB = 0;
+
+      var uiTimer = setInterval(function(){
+        var now = Date.now();
+        var spd = Math.max(0, (doneBytes - lastB) / Math.max((now - lastT) / 1000, 0.1));
+        lastT = now; lastB = doneBytes;
+        var pct = (doneBytes * 100 / total).toFixed(1);
+        var mb = (doneBytes / 1048576).toFixed(1);
+        var tmb = (total / 1048576).toFixed(1);
+        var kb = Math.round(spd / 1024);
+        var eta = spd > 1024 ? Math.round((total - doneBytes) / spd) : -1;
+        bar.value = doneBytes * 100 / total;
+        txt.textContent = '已下载 ' + pct + '%（' + mb + ' / ' + tmb + ' MB）· 当前 ' + kb +
+          ' KB/s' + (eta >= 0 ? ' · 预计还需约 ' + eta + ' 秒' : '') + '（下载中请勿关闭页面）';
+      }, 1000);
+
+      function worker() {
+        if (st.cancelled || !idxs.length) return Promise.resolve();
+        var i = idxs.pop();
+        var s = i * CHUNK;
+        var e = Math.min(s + CHUNK, total) - 1;
+        return fetchRange(s, e).then(function(buf){
+          chunks[i] = buf;
+          doneBytes += (e - s + 1);
+          return worker();
+        });
+      }
+
+      var pool = [];
+      for (var w = 0; w < WORKERS; w++) pool.push(worker());
+      return Promise.all(pool).then(function(){
+        clearInterval(uiTimer);
+        if (st.cancelled) throw new Error('已取消');
+        txt.textContent = '下载完成，正在生成文件并保存...';
+        var blob = new Blob(chunks, { type: 'application/octet-stream' });
+        var objUrl = URL.createObjectURL(blob);
+        var a = document.createElement('a');
+        a.href = objUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        st.running = false;
+        btn.textContent = '加速下载（多线程推荐）';
+        bar.value = 100;
+        while (txt.firstChild) txt.removeChild(txt.firstChild);
+        txt.appendChild(document.createTextNode('文件已生成！若浏览器未自动弹出保存，'));
+        var again = document.createElement('a');
+        again.href = objUrl;
+        again.download = filename;
+        again.textContent = '点这里保存 ' + filename;
+        txt.appendChild(again);
+        txt.appendChild(document.createTextNode('。'));
+        setTimeout(function(){ URL.revokeObjectURL(objUrl); }, 10 * 60 * 1000);
+      }, function(err){
+        clearInterval(uiTimer);
+        throw err;
+      });
+    }).catch(function(err){
+      st.running = false;
+      btn.textContent = '加速下载（多线程推荐）';
+      if (st.cancelled || (err && err.message === '已取消')) {
+        txt.textContent = '已取消下载，可重新点击「加速下载」按钮开始。';
+      } else {
+        txt.textContent = '加速下载未完成：' + (err && err.message ? err.message : String(err)) +
+          '。可点击重试，或改用「普通下载 / 官方源直连」。';
+      }
+    });
+  };
+})();
+</script>"""
+
+
 def packages_card_body(cfg, authed):
     """生成软件下载主体 HTML。只包含 App 安装包，绝不含任何 .ovpn 或密钥。"""
     cards = []
@@ -2028,11 +2195,22 @@ def packages_card_body(cfg, authed):
             badge = '<span class="tag on">服务器直发</span>'
             src_line = "服务器已存安装包（%s），可直接下载" % size_txt
             btn_txt = "本服务器下载（%s）" % size_txt
-            extra_links.append('<a href="/pkg/%s?src=official">服务器下载慢？点这里走官方源直连</a>' % key)
+            extra_links.append('<a href="/pkg/%s?src=official">也可以试试官方源直连</a>' % key)
+            btn_block = (
+                '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">'
+                '<button type="button" class="btn primary" id="fastbtn-%s" '
+                'onclick="fastPkgDownload(\'%s\',\'%s\')">加速下载（多线程推荐）</button>'
+                '<a class="btn" href="/pkg/%s">普通下载（%s）</a></div>'
+                '<div id="fastprog-%s" style="display:none;margin-top:8px">'
+                '<progress id="fastbar-%s" value="0" max="100" style="width:100%%;height:14px"></progress>'
+                '<div class="hint" id="fasttxt-%s" style="margin-top:4px"></div></div>'
+            ) % (key, key, info["filename"], key, html.escape(size_txt), key, key, key)
         else:
             badge = '<span class="tag">官方源</span>'
             src_line = "服务器暂未存安装包，点击后自动跳转到官方下载源"
             btn_txt = "下载安装包"
+            btn_block = ('<div><a class="btn primary" href="/pkg/%s">%s</a></div>'
+                         % (key, html.escape(btn_txt)))
 
         if key == "android":
             extra_links.append('<a href="%s" target="_blank" rel="noopener">有 Google Play？下官方蓝标 OpenVPN Connect</a>'
@@ -2056,7 +2234,7 @@ def packages_card_body(cfg, authed):
             '<div style="border:1px solid #e3e6ea;border-radius:8px;padding:14px;background:#fbfcfd">'
             '<div style="font-weight:600;font-size:15px;margin-bottom:4px">%s %s</div>'
             '<div class="hint" style="margin:0 0 10px">%s</div>'
-            '<div><a class="btn primary" href="/pkg/%s">%s</a></div>'
+            '%s'
             '<div class="hint" style="margin-top:8px">%s</div>'
             '<div class="hint" style="margin-top:8px"><b>导入方法：</b>%s</div>'
             '%s'
@@ -2064,7 +2242,7 @@ def packages_card_body(cfg, authed):
             '</div>'
         ) % (
             html.escape(info["label"]), badge, html.escape(info["sub"]),
-            key, html.escape(btn_txt), html.escape(src_line), html.escape(info["howto"]),
+            btn_block, html.escape(src_line), html.escape(info["howto"]),
             ('<div class="hint" style="margin-top:6px">' + " · ".join(extra_links) + '</div>') if extra_links else "",
             admin_part,
         )
@@ -2093,8 +2271,9 @@ def packages_card_body(cfg, authed):
     if authed:
         admin_box = (
             '<div style="margin-top:12px;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px">'
-            '<div style="font-size:13px"><b>国内用户下载慢？</b>把安装包预先存到这台 VPN 服务器上，'
-            '用户点下载时直接从服务器本机传输，不用连国外官网。</div>'
+            '<div style="font-size:13px"><b>关于下载速度：</b>跨境线路丢包会让浏览器默认的单线程下载掉到几十 KB/s。'
+            '预下载到服务器后，用户点「加速下载（多线程推荐）」可在网页内并发拉取分段拼装，'
+            '通常比单线程快数倍到十倍；若官方源本身更快，也可点「官方源直连」。</div>'
             '<div style="margin-top:6px">%s</div>'
             '</div>'
         ) % _pkg_fetch_form_btn("all", "一键预下载 / 更新全部安装包到服务器", "primary")
@@ -2102,14 +2281,14 @@ def packages_card_body(cfg, authed):
     tip = ('<div class="hint" style="margin-bottom:12px">这里只提供<b>客户端软件安装包</b>，不含任何账号密钥，'
            '可以直接把免登录下载页发给同事朋友。<b>VPN 配置文件（.ovpn）</b>请在下方「客户端列表」按账户下载。')
     if not authed:
-        tip += '安装包若从本服务器下载较慢，可改点下方的「官方源直连」，或先连上 VPN 后再来下载。'
+        tip += '建议优先点<b>「加速下载（多线程推荐）」</b>，会自动绕过单线程限速并在完成后弹出保存；下载中请不要关闭本页。'
     tip += '</div>'
     return (
         '%s'
         '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">%s</div>'
         '%s'
         '%s'
-    ) % (tip, "".join(cards), admin_box, refresh_js)
+    ) % (tip, "".join(cards), admin_box, refresh_js) + FAST_PKG_JS
 
 
 def card_apps(cfg, base_url=""):
