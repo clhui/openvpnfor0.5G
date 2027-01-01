@@ -52,6 +52,11 @@ check_grep 'def read_client_profile'      openvpn-panel.py "下载出口统一�
 check_grep 'route-nopull'                 openvpn-panel.py "单账户不分流通过本地 route-nopull 生效"
 check_grep 'no_split_clients'             openvpn-panel.py "config.json 记录不分流客户端名单"
 check_grep 'def ensure_client_config_dir' openvpn-panel.py "自动补齐 client-config-dir（UDP/TCP）"
+# 客户端软件下载：/get 与 /pkg/ 必须在登录拦截之前，安装包必须流式发送（防 0.5G 小内存爆内存）
+check_grep 'def send_package_file'        openvpn-panel.py "安装包流式发送函数（含 Range 支持）"
+check_grep 'path == "/get"'               openvpn-panel.py "公开客户端软件下载页 /get"
+check_grep 'path.startswith("/pkg/")'     openvpn-panel.py "安装包下载路由 /pkg/<平台>"
+check_grep 'validate_package_file'        openvpn-panel.py "安装包魔数/体积校验（防把 HTML 错误页存成包）"
 
 echo
 if [[ $fail -eq 0 ]]; then

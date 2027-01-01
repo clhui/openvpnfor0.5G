@@ -9,6 +9,27 @@
 
 ## 2027-01-01
 
+### 新增：客户端软件下载直接集成到面板（支持免登录公开下载页与服务器本机直发）
+
+需求：新设备打开面板就能直接下载 OpenVPN 客户端安装包，不用自己去外网找官网、Google Play 或 APK。
+
+- 新增免登录公开下载页 **`/get`**：提供 Windows（OpenVPN Connect 官方 MSI）、macOS（官方 DMG）、
+  安卓（F-Droid 开源版 OpenVPN for Android APK，免谷歌框架；另附 Google Play 官方蓝标 Connect 链接）
+  与 iOS（App Store 链接，提示国区下架需非国区 Apple ID）下载入口和 `.ovpn` 导入图文步骤。
+  页面只含 App 安装包，**不含任何 `.ovpn` / 私钥 / 账户列表**，可直接发给别人；`/login` 登录页也加了入口
+- 新增安装包下载路由 **`/pkg/<windows|macos|android>`**（免登录）：
+  - 本地已预下载安装包时，由面板流式分块发送（64KB/块，不把上百 MB 读进内存），支持 `Range` 断点续传
+    （206/416），下载期间 socket 超时放宽到 600s，慢速下载不会被 20s 请求超时掐断
+  - 本地未预下载时 302 跳转官方源（Windows/macOS 跳 OpenVPN 官方永久直链，安卓实时解析 F-Droid 最新版本号）
+  - 支持 `/pkg/<平台>?src=official` 强制跳官方源：跨境裸连服务器丢包限速、直下慢时可一键换官方 CDN 下载
+- 管理面板首页新增「客户端软件下载」卡片：显示各平台托管状态/大小，管理员可点按钮后台守护线程预下载/更新
+  安装包到 `/var/lib/openvpn-panel/packages`（页面每 5 秒自动刷新进度），下载不阻塞面板其他请求
+- 安装包安全校验：流式写 `.part` 临时文件，校验体积、非 HTML 错误页、平台魔数（MSI 为 OLE2 `D0CF11E0`，
+  APK 为 `PK`，DMG 尾部 `koly`）全部通过才原子替换正式文件，拉取失败不破坏原有可用安装包；磁盘剩余空间不足时拒绝拉取
+- 新增 CLI `openvpn-panel.py --fetch-packages [all|windows|macos|android]` 方便在服务器上一键预下载
+- 顺手修复「链接」生成页 `token_page` 只显示相对路径 `/d/...` 的问题：现在显示带域名端口的完整 URL，
+  并在页面上附上 `/get` 免登录软件下载链接
+
 ### 新增：单个账户可开关「不分流（全走 VPN）」，修复 ccd 首次不自动生效
 
 需求：只想让某一个连接账户全部走 VPN（不使用国内直连分流），其他账户照常分流。

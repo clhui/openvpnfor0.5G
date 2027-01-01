@@ -27,12 +27,14 @@ import secrets
 import socket
 import ssl
 import struct
+import shutil
 import subprocess
 import sys
 import tarfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -91,6 +93,7 @@ def load_config():
     cfg.setdefault("foreign_cidr_file", "/etc/openvpn/ce-foreign-cidrs.txt")
     cfg.setdefault("cats_file", "/etc/openvpn/ce-cats.json")
     cfg.setdefault("ccd_dir", "/etc/openvpn/ccd")
+    cfg.setdefault("packages_dir", "/var/lib/openvpn-panel/packages")
     # 开启「不分流（全走 VPN）」的客户端名称列表：本地加 route-nopull，丢掉服务端推的国内直连段
     cfg.setdefault("no_split_clients", [])
     cfg.setdefault("services", ["openvpn-server@server", "dnsmasq", "openvpn-panel"])
@@ -1679,7 +1682,8 @@ def page(title, body, authed=True):
     if authed:
         nav = ('<div class="top"><div><h1>OpenVPN 管理面板</h1>'
                '<div class="sub" style="margin:0">客户端 · 分流 · 运维</div></div>'
-               '<div><a class="btn" href="/rules">生效清单</a> '
+               '<div><a class="btn" href="/get">客户端下载</a> '
+               '<a class="btn" href="/rules">生效清单</a> '
                '<a class="btn" href="/lab">实验台</a> '
                '<a class="btn" href="/audit">审计日志</a> '
                '<a class="btn" href="/logout">退出</a></div></div>')
@@ -1709,8 +1713,439 @@ def login_page(err="", need_totp=False):
     %s
     <button class="primary" style="width:100%%">登录</button>
   </form>
+  <div style="text-align:center;margin-top:14px;font-size:13px">
+    <a href="/get">下载客户端软件（Windows / 安卓 / 苹果，免登录）</a>
+  </div>
 </div>""" % (msg, totp_input)
     return page("登录", body, authed=False)
+
+
+# ---------------------------------------------------------------------------
+# 客户端软件安装包托管与下载（App 安装包不含密钥，/get 与 /pkg/<平台> 支持免登录）
+# ---------------------------------------------------------------------------
+APP_PACKAGES = {
+    "windows": {
+        "label": "Windows 客户端",
+        "sub": "OpenVPN Connect 官方版（Win 10 / Win 11，64 位）",
+        "filename": "OpenVPN-Connect-Windows.msi",
+        "ctype": "application/x-msi",
+        "url": "https://openvpn.net/downloads/openvpn-connect-v3-windows.msi",
+        "official_page": "https://openvpn.net/client/",
+        "min_size": 30 * 1024 * 1024,
+        "howto": "双击 .msi 安装 → 打开 OpenVPN Connect → 右上角「+」→ Upload File 选 .ovpn",
+    },
+    "macos": {
+        "label": "macOS 客户端",
+        "sub": "OpenVPN Connect 官方版（macOS 安装镜像 DMG）",
+        "filename": "OpenVPN-Connect-macOS.dmg",
+        "ctype": "application/x-apple-diskimage",
+        "url": "https://openvpn.net/downloads/openvpn-connect-v3-macos.dmg",
+        "official_page": "https://openvpn.net/client/",
+        "min_size": 50 * 1024 * 1024,
+        "howto": "打开 .dmg 把 OpenVPN Connect 拖进「应用程序」→ 首次打开允许添加 VPN 配置 → 导入 .ovpn",
+    },
+    "android": {
+        "label": "安卓 Android 客户端",
+        "sub": "APK 直装（开源版 OpenVPN for Android，免谷歌框架，兼容所有 .ovpn）",
+        "filename": "OpenVPN-for-Android.apk",
+        "ctype": "application/vnd.android.package-archive",
+        "url": "",  # 从 F-Droid API 动态解析最新版本
+        "official_page": "https://f-droid.org/packages/de.blinkt.openvpn/",
+        "min_size": 5 * 1024 * 1024,
+        "howto": "允许「安装未知来源应用」→ 安装 APK → 打开 App 点右上角「+」→ 从文件导入 .ovpn",
+    },
+}
+APP_PACKAGE_ORDER = ("windows", "macos", "android")
+IOS_APPSTORE_URL = "https://apps.apple.com/app/openvpn-connect/id590379981"
+GOOGLE_PLAY_URL = "https://play.google.com/store/apps/details?id=net.openvpn.openvpn"
+PKG_MAX_BYTES = 1024 * 1024 * 1024  # 单个安装包上限 1GB，防止异常流量撑爆磁盘
+
+_pkg_state_lock = threading.Lock()
+_pkg_state = {}   # key -> {"running": bool, "done": int, "total": int, "msg": str, "ok": bool|None}
+_pkg_fetch_locks = {}
+PKG_HTTP_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+
+def pkg_dir(cfg):
+    d = cfg.get("packages_dir") or "/var/lib/openvpn-panel/packages"
+    return d
+
+
+def pkg_local_info(cfg, key):
+    """返回 (文件路径或 None, 文件大小字节, sidecar 元数据 dict)"""
+    if key not in APP_PACKAGES:
+        return None, 0, {}
+    meta_info = APP_PACKAGES[key]
+    fp = os.path.join(pkg_dir(cfg), meta_info["filename"])
+    try:
+        sz = os.path.getsize(fp)
+    except OSError:
+        return None, 0, {}
+    if sz < meta_info["min_size"]:
+        return None, sz, {}
+    meta = {}
+    try:
+        with open(fp + ".json", "r", encoding="utf-8") as f:
+            m = json.load(f)
+            if isinstance(m, dict):
+                meta = m
+    except (OSError, ValueError):
+        pass
+    return fp, sz, meta
+
+
+def resolve_package_url(key):
+    """解析上游下载地址，返回 (下载 URL, 版本说明文字)；解析失败 url 返回空串"""
+    if key not in APP_PACKAGES:
+        return "", ""
+    meta_info = APP_PACKAGES[key]
+    if key != "android":
+        return meta_info["url"], ""
+    # 安卓：F-Droid API v1 返回 packages 列表（含 versionName / versionCode），
+    # 对应仓库文件固定命名为 <包名>_<versionCode>.apk
+    try:
+        req = urllib.request.Request(
+            "https://f-droid.org/api/v1/packages/de.blinkt.openvpn",
+            headers={"User-Agent": PKG_HTTP_UA, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.loads(r.read(4 * 1024 * 1024).decode("utf-8"))
+        pkgs = data.get("packages") or []
+        if isinstance(pkgs, dict):
+            pkgs = [dict(v, versionName=k) for k, v in pkgs.items()]
+        best = None
+        for item in pkgs:
+            if not isinstance(item, dict):
+                continue
+            vc = item.get("versionCode")
+            if isinstance(vc, int) and (best is None or vc > best.get("versionCode", 0)):
+                best = item
+        if best and best.get("versionCode"):
+            vc = best["versionCode"]
+            vn = str(best.get("versionName") or vc)
+            return ("https://f-droid.org/repo/de.blinkt.openvpn_%s.apk" % vc,
+                    "v%s" % vn)
+    except Exception as e:  # noqa: BLE001
+        _pkg_log("resolve android url failed: %r" % (e,))
+    return "", ""
+
+
+def _pkg_log(msg):
+    try:
+        sys.stderr.write("[panel-packages] %s\n" % msg)
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _pkg_state_update(key, **kw):
+    with _pkg_state_lock:
+        st = dict(_pkg_state.get(key) or {})
+        st.update(kw)
+        _pkg_state[key] = st
+
+
+def pkg_state(key):
+    with _pkg_state_lock:
+        return dict(_pkg_state.get(key) or {})
+
+
+def validate_package_file(key, path):
+    """校验下载到本地的安装包：大小合理、不是 HTML 错误页、魔数匹配"""
+    meta_info = APP_PACKAGES[key]
+    try:
+        sz = os.path.getsize(path)
+    except OSError as e:
+        return False, "读取文件失败: %s" % e
+    if sz < meta_info["min_size"]:
+        return False, "文件太小（%d 字节），不像安装包" % sz
+    if sz > PKG_MAX_BYTES:
+        return False, "文件超过 1GB 上限"
+    try:
+        with open(path, "rb") as f:
+            head = f.read(1024)
+            if not head or head.lstrip()[:1] == b"<":
+                return False, "下载到的是网页而不是安装包（可能官网返回了错误页）"
+            if key == "windows":
+                # Windows Installer .msi 是 OLE2 复合文档（D0CF11E0），不是 MZ
+                if head[:8] != b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+                    return False, "不是有效的 MSI 安装包（文件头不匹配）"
+            elif key == "android":
+                if head[:4] != b"PK\x03\x04":
+                    return False, "不是有效的 APK（ZIP）文件"
+            elif key == "macos":
+                # DMG (UDIF) 尾部 512 字节块以 magic "koly" 标识开头
+                f.seek(-512, os.SEEK_END)
+                tail = f.read(512)
+                if b"koly" not in tail:
+                    return False, "不是有效的 DMG 磁盘镜像（尾部缺少 koly 标识）"
+    except OSError as e:
+        return False, "校验文件失败: %s" % e
+    return True, "ok"
+
+
+def fetch_package(cfg, key):
+    """同步流式下载安装包到服务器本地（64KB 分块，内存占用极小）。返回 (ok, message)"""
+    if key not in APP_PACKAGES:
+        return False, "未知的平台: %s" % key
+    with _pkg_state_lock:
+        lk = _pkg_fetch_locks.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _pkg_fetch_locks[key] = lk
+    if not lk.acquire(blocking=False):
+        return False, "该平台安装包正在拉取中，请稍候刷新查看"
+
+    d = pkg_dir(cfg)
+    meta_info = APP_PACKAGES[key]
+    final_path = os.path.join(d, meta_info["filename"])
+    tmp_path = final_path + ".part"
+    try:
+        _pkg_state_update(key, running=True, done=0, total=0, msg="正在解析下载地址...", ok=None)
+        os.makedirs(d, exist_ok=True)
+        os.chmod(d, 0o755)
+
+        free = shutil.disk_usage(d).free
+        if free < meta_info["min_size"] + 300 * 1024 * 1024:
+            raise RuntimeError("服务器剩余磁盘不足（仅剩 %.0f MB），已取消拉取以免写满磁盘"
+                               % (free / 1048576))
+
+        url, ver_label = resolve_package_url(key)
+        if not url:
+            if key == "android":
+                # API 暂时不可用时按 F-Droid 页面兜底提示，不乱猜版本号
+                raise RuntimeError("暂时无法从 F-Droid 获取最新安卓版本号，请稍后重试（或用页面上的官方链接直接下载）")
+            url = meta_info["url"]
+
+        _pkg_state_update(key, msg="正在从官方源下载 " + (ver_label or meta_info["label"]))
+        req = urllib.request.Request(url, headers={"User-Agent": PKG_HTTP_UA})
+        t0 = time.time()
+        done = 0
+        with urllib.request.urlopen(req, timeout=30) as resp, open(tmp_path, "wb") as out:
+            try:
+                total = int(resp.headers.get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                total = 0
+            _pkg_state_update(key, total=total)
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                done += len(chunk)
+                if done > PKG_MAX_BYTES:
+                    raise RuntimeError("下载超过 1GB 上限，已中止")
+                if done % (2 * 1024 * 1024) < 256 * 1024 or done < 1024 * 1024:
+                    _pkg_state_update(key, done=done)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        _pkg_state_update(key, done=done)
+
+        ok, why = validate_package_file(key, tmp_path)
+        if not ok:
+            raise RuntimeError("文件校验未通过：" + why)
+
+        os.replace(tmp_path, final_path)
+        os.chmod(final_path, 0o644)
+        meta = {
+            "fetched_at": int(time.time()),
+            "fetched_at_str": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "source_url": url,
+            "version_label": ver_label,
+            "size": done,
+        }
+        try:
+            with open(final_path + ".json", "w", encoding="utf-8") as mf:
+                json.dump(meta, mf, ensure_ascii=False, indent=2)
+            os.chmod(final_path + ".json", 0o644)
+        except OSError:
+            pass
+
+        dt = max(time.time() - t0, 0.1)
+        msg = "已保存到服务器（%.1f MB，平均 %.1f MB/s%s）" % (
+            done / 1048576, done / 1048576 / dt, ("，" + ver_label) if ver_label else "")
+        _pkg_state_update(key, running=False, ok=True, msg=msg)
+        return True, msg
+    except Exception as e:  # noqa: BLE001
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        msg = str(e) or repr(e)
+        _pkg_state_update(key, running=False, ok=False, msg="拉取失败：" + msg)
+        _pkg_log("fetch %s failed: %s" % (key, msg))
+        return False, msg
+    finally:
+        try:
+            lk.release()
+        except RuntimeError:
+            pass
+
+
+def start_package_fetch(cfg, key):
+    """后台守护线程拉取安装包，立即返回（不阻塞面板请求）"""
+    if key != "all" and key not in APP_PACKAGES:
+        return False, "未知平台"
+    keys = list(APP_PACKAGE_ORDER) if key == "all" else [key]
+    started = []
+    for k in keys:
+        st = pkg_state(k)
+        if st.get("running"):
+            continue
+        fp, _, _ = pkg_local_info(cfg, k)
+        if st.get("msg") == "正在排队...":
+            continue
+        _pkg_state_update(k, running=True, msg="正在排队...", done=0)
+        import copy as _copy
+        snap = _copy.deepcopy(cfg)
+        t = threading.Thread(target=fetch_package, args=(snap, k), daemon=True,
+                             name="pkg-fetch-" + k)
+        t.start()
+        started.append(APP_PACKAGES[k]["label"])
+    if not started:
+        return False, "所选平台的安装包都正在拉取中，请稍候刷新查看进度"
+    return True, "已开始后台拉取：" + "、".join(started) + "。安装包较大（约 40~260 MB），页面每 5 秒自动刷新进度。"
+
+
+def _pkg_fetch_form_btn(key, label, cls=""):
+    return ('<form method=post action="/packages/fetch" style="display:inline;margin:2px 2px 0 0">'
+            '<input type=hidden name=key value="%s">'
+            '<button class="%s">%s</button></form>') % (html.escape(key), cls, html.escape(label))
+
+
+def packages_card_body(cfg, authed):
+    """生成软件下载主体 HTML。只包含 App 安装包，绝不含任何 .ovpn 或密钥。"""
+    cards = []
+    for key in APP_PACKAGE_ORDER:
+        info = APP_PACKAGES[key]
+        fp, sz, meta = pkg_local_info(cfg, key)
+        st = pkg_state(key)
+
+        extra_links = []
+        if fp:
+            size_txt = "%.1f MB" % (sz / 1048576)
+            badge = '<span class="tag on">服务器直发</span>'
+            src_line = "服务器已存安装包（%s），可直接下载" % size_txt
+            btn_txt = "本服务器下载（%s）" % size_txt
+            extra_links.append('<a href="/pkg/%s?src=official">服务器下载慢？点这里走官方源直连</a>' % key)
+        else:
+            badge = '<span class="tag">官方源</span>'
+            src_line = "服务器暂未存安装包，点击后自动跳转到官方下载源"
+            btn_txt = "下载安装包"
+
+        if key == "android":
+            extra_links.append('<a href="%s" target="_blank" rel="noopener">有 Google Play？下官方蓝标 OpenVPN Connect</a>'
+                               % html.escape(GOOGLE_PLAY_URL))
+            if meta.get("version_label"):
+                src_line += " · " + html.escape(meta["version_label"])
+        elif key == "windows":
+            extra_links.append('<a href="https://openvpn.net/community-downloads/" target="_blank" rel="noopener">偏好经典版 OpenVPN GUI（社区版）？</a>')
+
+        admin_part = ""
+        if authed:
+            admin_part = (
+                '<div style="margin-top:8px;border-top:1px dashed #e5e7eb;padding-top:6px">'
+                '%s<div class="hint" style="margin-top:4px">%s</div></div>'
+            ) % (
+                _pkg_fetch_form_btn(key, "更新安装包到服务器" if fp else "预下载到服务器"),
+                html.escape(st.get("msg", "")) if st.get("msg") else "预下载后别人从这台服务器直接拉安装包，速度更快",
+            )
+
+        item_html = (
+            '<div style="border:1px solid #e3e6ea;border-radius:8px;padding:14px;background:#fbfcfd">'
+            '<div style="font-weight:600;font-size:15px;margin-bottom:4px">%s %s</div>'
+            '<div class="hint" style="margin:0 0 10px">%s</div>'
+            '<div><a class="btn primary" href="/pkg/%s">%s</a></div>'
+            '<div class="hint" style="margin-top:8px">%s</div>'
+            '<div class="hint" style="margin-top:8px"><b>导入方法：</b>%s</div>'
+            '%s'
+            '%s'
+            '</div>'
+        ) % (
+            html.escape(info["label"]), badge, html.escape(info["sub"]),
+            key, html.escape(btn_txt), html.escape(src_line), html.escape(info["howto"]),
+            ('<div class="hint" style="margin-top:6px">' + " · ".join(extra_links) + '</div>') if extra_links else "",
+            admin_part,
+        )
+        cards.append(item_html)
+
+    # iOS 单独一张卡片（iOS 不支持直接网页侧载 IPA，只能跳 App Store）
+    ios_html = (
+        '<div style="border:1px solid #e3e6ea;border-radius:8px;padding:14px;background:#fbfcfd">'
+        '<div style="font-weight:600;font-size:15px;margin-bottom:4px">iPhone / iPad 客户端 '
+        '<span class="tag">App Store</span></div>'
+        '<div class="hint" style="margin:0 0 10px">OpenVPN Connect 官方版（苹果设备只能从 App Store 安装）</div>'
+        '<div><a class="btn primary" href="%s" target="_blank" rel="noopener">去 App Store 下载</a></div>'
+        '<div class="hint" style="margin-top:8px;color:#b45309">注意：国区 App Store 已下架此类 App。'
+        '如果搜不到，需要退出 App Store 账号，换非国区（如美区）Apple ID 登录后再下。</div>'
+        '<div class="hint" style="margin-top:8px"><b>导入方法：</b>在 Safari 下载好 .ovpn 配置 → 点浏览器下载记录里的文件 → '
+        '左下角「分享」→ 往右滑找到「用 OpenVPN Connect 打开」（或 App 内「+」→ File 选文件）</div>'
+        '</div>'
+    ) % html.escape(IOS_APPSTORE_URL)
+    cards.append(ios_html)
+
+    any_running = any(pkg_state(k).get("running") for k in APP_PACKAGE_ORDER)
+    refresh_js = ("<script>setTimeout(function(){location.reload()},5000)</script>"
+                  if (authed and any_running) else "")
+
+    admin_box = ""
+    if authed:
+        admin_box = (
+            '<div style="margin-top:12px;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px">'
+            '<div style="font-size:13px"><b>国内用户下载慢？</b>把安装包预先存到这台 VPN 服务器上，'
+            '用户点下载时直接从服务器本机传输，不用连国外官网。</div>'
+            '<div style="margin-top:6px">%s</div>'
+            '</div>'
+        ) % _pkg_fetch_form_btn("all", "一键预下载 / 更新全部安装包到服务器", "primary")
+
+    tip = ('<div class="hint" style="margin-bottom:12px">这里只提供<b>客户端软件安装包</b>，不含任何账号密钥，'
+           '可以直接把免登录下载页发给同事朋友。<b>VPN 配置文件（.ovpn）</b>请在下方「客户端列表」按账户下载。')
+    if not authed:
+        tip += '安装包若从本服务器下载较慢，可改点下方的「官方源直连」，或先连上 VPN 后再来下载。'
+    tip += '</div>'
+    return (
+        '%s'
+        '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px">%s</div>'
+        '%s'
+        '%s'
+    ) % (tip, "".join(cards), admin_box, refresh_js)
+
+
+def card_apps(cfg, base_url=""):
+    share_line = ""
+    if base_url:
+        share_line = (
+            '<div class="hint" style="margin-top:10px">免登录下载页（直接发给别人，对方不用密码就能下软件）：'
+            '<a href="%s/get" target="_blank" class="mono">%s/get</a></div>'
+        ) % (html.escape(base_url), html.escape(base_url))
+    return ('<div class="card"><h2>客户端软件下载（App 安装包） '
+            '<span class="tag">免登录可下</span></h2>%s%s</div>'
+            ) % (packages_card_body(cfg, True), share_line)
+
+
+def public_apps_page(cfg, base_url=""):
+    login_hint = (
+        '<div style="margin-top:16px;padding:10px 12px;border:1px solid #fde68a;background:#fffbeb;'
+        'border-radius:8px;font-size:13px;color:#92400e">'
+        '<b>还差一步：要连上这台 VPN，你还需要 .ovpn 配置文件。</b><br>'
+        '安装包只是软件本身，里面没有你的账号。请找管理员要该账户的 .ovpn 文件'
+        '（或一次性配置下载链接），下载后在客户端里导入即可，不需要登录管理后台。</div>'
+    )
+    body = (
+        '<div class="top" style="margin-bottom:12px"><div><h1>OpenVPN 客户端下载</h1>'
+        '<div class="sub" style="margin:0">Windows · macOS · 安卓 · iPhone/iPad</div></div></div>'
+        '<div class="card"><h2>1. 下载并安装客户端软件</h2>%s</div>'
+        '<div class="card"><h2>2. 导入你的 .ovpn 配置文件</h2>'
+        '<div style="font-size:13px;line-height:1.9">'
+        '① 拿到管理员发给你的 <code>.ovpn</code> 文件（或用管理员给的临时下载链接在浏览器直接下载）；<br>'
+        '② 打开刚装好的 OpenVPN 客户端，选择「导入 / Import / 右上角 +」→ 选择文件，找到刚下载的 <code>.ovpn</code>；<br>'
+        '③ 保存配置，把开关拨到「连接」。如果提示输入用户名密码，按管理员给你的账号密码填写（内嵌了密码的配置会自动跳过）。'
+        '</div>%s</div>'
+        '<div style="text-align:center;margin-top:16px" class="hint">'
+        '<a href="/login">管理员登录后台 →</a></div>'
+    ) % (packages_card_body(cfg, False), login_hint)
+    return page("OpenVPN 客户端下载", body, authed=False)
 
 
 def card_clients(cfg, clients):
@@ -3446,6 +3881,8 @@ def card_guide():
     items = [
         ("#g-basic", "我只是想正常联网",
          "已经配好了，这一页不用改任何东西。要加设备或重下配置才来第一张卡。"),
+        ("#g-apps", "要下载客户端软件",
+         "Windows / 安卓 / 苹果安装包直接下，还有免登录公开页可发给别人。"),
         ("/lab", "某个网站打不开",
          "去实验台看它被判成「走 VPN」还是「直连」，先定位再改。"),
         ("#g-route", "想给某个站单独指定",
@@ -3465,7 +3902,7 @@ def card_guide():
 """ % cells
 
 
-def dashboard(cfg, msg="", err="", warn="", probe=""):
+def dashboard(cfg, msg="", err="", warn="", probe="", base_url=""):
     clients = list_clients(cfg)
     domains = read_whitelist(cfg)
     online = parse_status(cfg)
@@ -3481,6 +3918,7 @@ def dashboard(cfg, msg="", err="", warn="", probe=""):
 
     body = (banner
             + card_guide()
+            + anchor("g-apps", card_apps(cfg, base_url))
             + anchor("g-basic", card_clients(cfg, clients))
             + card_online(cfg, online)
             + card_services(cfg)
@@ -3493,16 +3931,24 @@ def dashboard(cfg, msg="", err="", warn="", probe=""):
     return page("管理面板", body)
 
 
-def token_page(name, token):
-    url = "/d/%s" % token
+def token_page(cfg, name, token, base_url=""):
+    if not base_url:
+        base_url = guess_base_url(cfg)
+    base = base_url.rstrip("/")
+    url = "%s/d/%s" % (base, token)
     body = f"""
-<div class="card" style="max-width:560px;margin:40px auto">
+<div class="card" style="max-width:620px;margin:40px auto">
   <h2>一次性下载链接</h2>
   <div class="msg ok">{html.escape(name)}.ovpn 的临时链接已生成</div>
   <div class="mono" style="background:#fbfcfd;border:1px solid var(--line);border-radius:8px;
-  padding:12px;margin-bottom:10px;word-break:break-all"><a href="{url}">{url}</a></div>
+  padding:12px;margin-bottom:10px;word-break:break-all"><a href="{html.escape(url)}">{html.escape(url)}</a></div>
   <div class="hint">{TOKEN_TTL // 60} 分钟内有效，下载一次后立即失效。
-  可以直接发给对方，不用把面板密码告诉他。</div>
+  可以直接复制<b>上面这个完整网址</b>发给对方，对方不用登录面板。</div>
+  <div style="margin-top:14px;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:13px">
+    对方设备还没装 OpenVPN 软件？让他先打开
+    <a href="{html.escape(base)}/get" target="_blank">{html.escape(base)}/get</a>
+    下载安装包（免登录），再回到这个页面下载配置。
+  </div>
   <div style="margin-top:16px"><a class="btn" href="/">返回面板</a></div>
 </div>"""
     return page("一次性链接", body)
@@ -3751,8 +4197,95 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def redirect(self, to, headers=None):
-        self.send_response(303)
+    def base_url(self, cfg):
+        host = (self.headers.get("Host") or "").strip()
+        if not re.match(r"^[A-Za-z0-9.\-:\[\]]+$", host):
+            return guess_base_url(cfg)
+        scheme = "https" if (cfg.get("tls_cert") and cfg.get("tls_key")) else "http"
+        return "%s://%s" % (scheme, host)
+
+    def send_package_file(self, cfg, key):
+        """流式发送安装包（支持 Range 断点续传；慢速下载不会被 20s 请求超时掐断）。
+
+        本地未预下载时 302 跳转到官方源，保证任何时候点下载都有东西可下。
+        这里只发送 APP_PACKAGES 里写死的安装包，路径不可由用户指定，无目录穿越风险。
+        """
+        if key not in APP_PACKAGES:
+            self.send_html(page("未找到", '<div class="msg err">未知平台</div>'), 404)
+            return
+        info = APP_PACKAGES[key]
+        # ?src=official 强制走官方源直连（跨境带宽窄、从服务器直下慢时可手动切换）
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        force_official = (qs.get("src") or [""])[0] == "official"
+        fp, sz, _ = pkg_local_info(cfg, key)
+        if not fp or force_official:
+            url, _v = resolve_package_url(key)
+            self.redirect(url or info["official_page"], code=302)
+            return
+
+        self.close_connection = True
+        try:
+            self.connection.settimeout(600)
+        except OSError:
+            pass
+
+        start, end, code = 0, sz - 1, 200
+        rng = self.headers.get("Range") or ""
+        if rng.startswith("bytes=") and "," not in rng:
+            spec = rng[6:].strip()
+            if "-" in spec:
+                a, _, b = spec.partition("-")
+                a, b = a.strip(), b.strip()
+                try:
+                    if a == "" and b.isdigit():
+                        length = int(b)
+                        if length > 0:
+                            start = max(0, sz - length)
+                            end = sz - 1
+                    elif a.isdigit():
+                        start = int(a)
+                        end = min(int(b), sz - 1) if b.isdigit() else sz - 1
+                    if start < 0 or start >= sz or end < start:
+                        self.send_response(416)
+                        self.send_header("Content-Range", "bytes */%d" % sz)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if rng:
+                        code = 206
+                except ValueError:
+                    pass
+
+        remaining = end - start + 1
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", info["ctype"])
+            self.send_header("Content-Length", str(remaining))
+            self.send_header("Accept-Ranges", "bytes")
+            if code == 206:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, sz))
+            self.send_header("Content-Disposition",
+                             'attachment; filename="%s"' % info["filename"])
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.end_headers()
+            if (self.command or "GET").upper() == "HEAD":
+                return
+            with open(fp, "rb") as f:
+                f.seek(start)
+                left = remaining
+                while left > 0:
+                    chunk = f.read(min(65536, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            # 客户端取消下载或网络抖动：安静结束，不写 500 错误日志
+            return
+
+    def redirect(self, to, headers=None, code=303):
+        self.send_response(code)
         self.send_header("Location", to)
         for k, v in (headers or []):
             self.send_header(k, v)
@@ -3851,6 +4384,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_bytes(data, "application/x-openvpn-profile", "%s.ovpn" % name)
             return
 
+        if path == "/get":
+            # 公开软件下载页：只含 App 安装包，不含任何 .ovpn / 私钥
+            self.send_html(public_apps_page(cfg, self.base_url(cfg)))
+            return
+
+        if path.startswith("/pkg/"):
+            key = urllib.parse.unquote(path[len("/pkg/"):]).strip("/")
+            self.send_package_file(cfg, key)
+            return
+
         if path == "/logout":
             raw = self.headers.get("Cookie")
             if raw:
@@ -3878,6 +4421,7 @@ class Handler(BaseHTTPRequestHandler):
                 err=(qs.get("err") or [""])[0],
                 warn=(qs.get("warn") or [""])[0],
                 probe=(qs.get("probe") or [""])[0],
+                base_url=self.base_url(cfg),
             ))
             return
 
@@ -4511,6 +5055,16 @@ class Handler(BaseHTTPRequestHandler):
                     "客户端 %s 已吊销，配置已删除" % name if ok else "吊销失败: " + out)
             return
 
+        if path == "/packages/fetch":
+            key = form.get("key", "").strip()
+            ok, msg = start_package_fetch(cfg, key)
+            audit(cfg, ip, "fetch-packages", "%s -> %s" % (key, "ok" if ok else msg))
+            if ok:
+                self.go("msg", msg)
+            else:
+                self.go("err", msg)
+            return
+
         if path == "/download-token":
             name = form.get("name", "").strip()
             if not CLIENT_NAME_RE.match(name):
@@ -4522,7 +5076,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.go("err", "无法写入令牌文件 %s: %s" % (TOKEN_FILE, e))
                 return
             audit(cfg, ip, "token-issue", name)
-            self.send_html(token_page(name, token))
+            self.send_html(token_page(cfg, name, token, self.base_url(cfg)))
             return
 
         # ---------- DNS 策略 ----------
@@ -4788,6 +5342,7 @@ USAGE = """OpenVPN 管理面板
   openvpn-panel.py --audit [N]        查看最近 N 条审计（默认 50）
   openvpn-panel.py --token <客户端> [分钟]  生成一次性下载链接（默认 5 分钟，可指定更长）
   openvpn-panel.py --bundle [路径]    打包全部客户端配置（默认 /root/*.tar.gz）
+  openvpn-panel.py --fetch-packages [all|windows|macos|android]  预下载安装包到服务器供面板直发
   openvpn-panel.py --lab <域名...>    实验台：看这些域名会走 VPN 还是直连
   openvpn-panel.py -h                 显示本帮助
 
@@ -4975,6 +5530,26 @@ def cli_bundle(path=""):
     return 0
 
 
+def cli_fetch_packages(which="all"):
+    cfg = load_config()
+    keys = list(APP_PACKAGE_ORDER) if which in ("all", "") else [which]
+    bad = [k for k in keys if k not in APP_PACKAGES]
+    if bad:
+        print("❌ 未知平台: %s（可选 all / %s）" % (", ".join(bad), " / ".join(APP_PACKAGE_ORDER)),
+              file=sys.stderr)
+        return 2
+    print("安装包保存目录: %s" % pkg_dir(cfg))
+    fails = 0
+    for k in keys:
+        print("▶ 正在拉取 %s ..." % APP_PACKAGES[k]["label"], flush=True)
+        ok, msg = fetch_package(cfg, k)
+        print("  %s %s" % ("✅" if ok else "❌", msg), flush=True)
+        if not ok:
+            fails += 1
+    print("免登录软件下载页: %s/get" % guess_base_url(cfg))
+    return 1 if fails else 0
+
+
 def main():
     global CFG
     args = sys.argv[1:]
@@ -5001,6 +5576,8 @@ def main():
                   file=sys.stderr)
             sys.exit(2)
         sys.exit(cli_token(args[1], args[2] if len(args) > 2 else None))
+    if args and args[0] == "--fetch-packages":
+        sys.exit(cli_fetch_packages(args[1] if len(args) > 1 else "all"))
     if args and args[0] == "--bundle":
         sys.exit(cli_bundle(args[1] if len(args) > 1 else ""))
     if args and args[0] == "--lab":
