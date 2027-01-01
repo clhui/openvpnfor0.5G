@@ -40,6 +40,13 @@ check_grep 'HEADER,CLIENT_LIST\|CLIENT_LIST,' openvpn-panel.py "状态解析兼�
 check_grep 'DEFAULT_FORWARD_POLICY'       install.sh      "启用 ufw 时必须放开转发"
 check_grep 'OPENVPN_AS_NAT'               install.sh      "必须写入 MASQUERADE 规则"
 check_grep 'ensure_vpn_forwarding'        install.sh      "校验阶段要复查转发/NAT"
+# 面板曾因为包装监听 socket 在主线程 accept() 里做 TLS 握手且无超时，被扫描器半截握手包卡死
+if grep -q 'wrap_socket(httpd.socket' openvpn-panel.py 2>/dev/null; then
+  bad "面板不得包装监听 socket（TLS 握手必须在子线程里做，否则会被慢连接卡死）"
+else
+  ok "面板监听 socket 未包装 SSL（主线程 accept 不阻塞）"
+fi
+check_grep 'settimeout'                   openvpn-panel.py "面板握手/请求必须设置 socket 超时"
 
 echo
 if [[ $fail -eq 0 ]]; then

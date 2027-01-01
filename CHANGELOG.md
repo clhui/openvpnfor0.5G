@@ -7,7 +7,34 @@
 
 ---
 
+## 2027-01-01
+
+### 修复：管理面板被慢连接/扫描器卡死（端口在听但全网打不开）
+
+现象：面板 `systemctl` 显示 `active`、8080 也在监听，防火墙全放行，但外网和本机
+`curl https://127.0.0.1:8080` 都超时，访问日志停更。
+
+根因：旧版用 `ctx.wrap_socket(httpd.socket, server_side=True)` 包装**监听 socket**。
+这会让 TLS 握手发生在 `ThreadingHTTPServer` 主线程的 `accept()` 内、且在进入子线程之前。
+扫描器连上端口后只发几十字节半截 ClientHello 就不再发数据，主线程便永久阻塞在无超时的
+`read()` 上，后续所有连接的 accept 队列（默认仅 5）被塞满，整个面板假死。
+
+- 监听 socket 保持纯 TCP，`accept()` 立即返回，主线程绝不做 TLS 握手
+- TLS 握手移到 `Handler.setup()`（子线程内）执行，握手超时 15 秒、HTTP 请求读取超时 20 秒
+- `request_queue_size` 从默认 5 提到 128，显式开启 `daemon_threads`
+- `scripts/check.sh` 增加静态检查：禁止包装监听 socket、必须保留超时设置
+
 ## 2026-12-13
+
+### 修复：启用防火墙后自动放开转发并补 NAT
+
+`install.sh` 启用 ufw 后会 flush 掉 Access Server 的 MASQUERADE，且 `DEFAULT_FORWARD_POLICY`
+为 DROP，导致客户端「连上但没网」：
+
+- 新增 `ensure_vpn_forwarding()`：`DEFAULT_FORWARD_POLICY="ACCEPT"`，向 `/etc/ufw/before.rules`
+  写入带 `# OPENVPN_AS_NAT` 标记的 `*nat` MASQUERADE（firewalld 走 `--add-masquerade`）
+- 新增 `dedupe_nat()`：`ufw reload` 对 `*nat` 是追加而非替换，去重并只在改过配置时才 reload
+- `verify_deployment` 增加 NAT 检查，`scripts/check.sh` 补对应静态检查
 
 ### 修复：装完授权为 0 时自动回落到免费 2 连接
 

@@ -3519,6 +3519,22 @@ def lab_page(cfg, text="", rows=None, msg="", err="", dropped=0):
 # ---------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
     server_version = "OpenVPNPanel/2.0"
+    # HTTP 请求读取超时（秒），防止慢连接长期占用处理线程
+    timeout = 20
+
+    def setup(self):
+        # TLS 握手放在子线程里做并带超时。
+        # 不要包装监听 socket：否则 accept() 会在主线程内联做 TLS 握手，
+        # 扫描器连上后不发完整 ClientHello 就会把主线程永久卡死（全站无响应）。
+        self.connection = self.request
+        self.connection.settimeout(15)
+        if getattr(self.server, "tls_context", None) is not None:
+            self.connection = self.server.tls_context.wrap_socket(
+                self.connection, server_side=True
+            )
+        self.connection.settimeout(self.timeout)
+        self.rfile = self.connection.makefile("rb", self.rbufsize)
+        self.wfile = self.connection.makefile("wb", self.wbufsize)
 
     # ---- 工具 ----
     def log_message(self, fmt, *args):
@@ -4814,7 +4830,13 @@ def main():
 
     host = CFG["bind"]
     port = int(CFG["port"])
-    httpd = ThreadingHTTPServer((host, port), Handler)
+
+    class _PanelHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+        request_queue_size = 128
+        tls_context = None
+
+    httpd = _PanelHTTPServer((host, port), Handler)
 
     scheme = "http"
     if CFG.get("tls_cert") and CFG.get("tls_key"):
@@ -4822,7 +4844,7 @@ def main():
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(CFG["tls_cert"], CFG["tls_key"])
-        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        httpd.tls_context = ctx
         scheme = "https"
 
     threading.Thread(target=auto_refresh_loop, daemon=True).start()
