@@ -47,6 +47,11 @@ else
   ok "面板监听 socket 未包装 SSL（主线程 accept 不阻塞）"
 fi
 check_grep 'settimeout'                   openvpn-panel.py "面板握手/请求必须设置 socket 超时"
+# 单账户「不分流」：必须在下载出口统一注入（否则 embed 重写 .ovpn 会把 route-nopull 冲掉）
+check_grep 'def read_client_profile'      openvpn-panel.py "下载出口统一注入函数（防 embed 冲掉）"
+check_grep 'route-nopull'                 openvpn-panel.py "单账户不分流通过本地 route-nopull 生效"
+check_grep 'no_split_clients'             openvpn-panel.py "config.json 记录不分流客户端名单"
+check_grep 'def ensure_client_config_dir' openvpn-panel.py "自动补齐 client-config-dir（UDP/TCP）"
 
 echo
 if [[ $fail -eq 0 ]]; then

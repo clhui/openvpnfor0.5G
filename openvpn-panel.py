@@ -91,6 +91,8 @@ def load_config():
     cfg.setdefault("foreign_cidr_file", "/etc/openvpn/ce-foreign-cidrs.txt")
     cfg.setdefault("cats_file", "/etc/openvpn/ce-cats.json")
     cfg.setdefault("ccd_dir", "/etc/openvpn/ccd")
+    # 开启「不分流（全走 VPN）」的客户端名称列表：本地加 route-nopull，丢掉服务端推的国内直连段
+    cfg.setdefault("no_split_clients", [])
     cfg.setdefault("services", ["openvpn-server@server", "dnsmasq", "openvpn-panel"])
     cfg.setdefault("totp_secret", "")
     cfg.setdefault("totp_pending", "")
@@ -666,11 +668,136 @@ def regenerate_clients(cfg):
     return True, "已保存，%d 个客户端配置已重新生成，请重新下载 .ovpn" % len(names)
 
 
+NO_SPLIT_BEGIN = "# === OPENVPN_PANEL_NO_SPLIT BEGIN ==="
+NO_SPLIT_END = "# === OPENVPN_PANEL_NO_SPLIT END ==="
+NO_SPLIT_LINES = [
+    "route-nopull",
+    "redirect-gateway def1 bypass-dhcp",
+    "dhcp-option DNS 10.8.0.1",
+]
+
+
+def no_split_names(cfg):
+    """开启「不分流（全走 VPN）」的客户端名称集合"""
+    return set(cfg.get("no_split_clients") or [])
+
+
+def render_client_profile(text, no_split):
+    """按开关渲染 .ovpn 文本（幂等：先剥掉旧标记块，再按需注入）。
+
+    服务端 china-direct 模式推几千条 net_gateway 国内直连路由，OpenVPN 服务端无法
+    只对单个客户端收回（ccd 只能加不能减，反向塞满 ccd 又会撑爆 PUSH_REPLY 上限）。
+    所以在客户端本地写 route-nopull 丢掉服务端路由，只按本地 redirect-gateway 全走 VPN。
+    """
+    out = []
+    skip = False
+    for line in text.splitlines():
+        st = line.strip()
+        if st == NO_SPLIT_BEGIN:
+            skip = True
+            continue
+        if st == NO_SPLIT_END:
+            skip = False
+            continue
+        if not skip:
+            out.append(line)
+    if not no_split:
+        return "\n".join(out).rstrip("\n") + "\n"
+    block = [
+        NO_SPLIT_BEGIN,
+        "# 面板已为该账户开启「不分流」：忽略服务端推送的国内直连路由，全部流量走 VPN",
+        *NO_SPLIT_LINES,
+        NO_SPLIT_END,
+    ]
+    idx = next((i for i, l in enumerate(out) if l.strip() == "<ca>"), len(out))
+    out[idx:idx] = block
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def read_client_profile(cfg, name):
+    """读取 .ovpn 并应用「不分流」开关，所有下载出口统一走这里。
+
+    为什么不在生成时写一次就完事：openvpn-ce.sh embed / add-client 会重写磁盘上的 .ovpn，
+    把注入的行冲掉。这里在出口读文件时统一渲染，并把磁盘文件一并自愈（保留原权限）。
+    """
+    fp = os.path.join(cfg["clients_dir"], name + ".ovpn")
+    with open(fp, "r", encoding="utf-8", errors="replace") as f:
+        raw = f.read()
+    new = render_client_profile(raw, name in no_split_names(cfg))
+    if new != raw:
+        tmp = "%s.nosplit.%d.tmp" % (fp, os.getpid())
+        try:
+            st = os.stat(fp)
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(new)
+            os.chmod(tmp, st.st_mode & 0o777)
+            os.replace(tmp, fp)
+        except OSError:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+    return new.encode("utf-8")
+
+
+def ensure_client_config_dir(cfg):
+    """确保 UDP/TCP 服务端配置里有 client-config-dir，返回被修改的文件路径列表。
+
+    apply-routes 重建 server.conf 后由面板兜底复查补上，只有真正补写了行才需要重启对应服务。
+    """
+    cdir = cfg.get("ccd_dir", "/etc/openvpn/ccd")
+    sconf = cfg.get("server_conf", "/etc/openvpn/server/server.conf")
+    candidates = [sconf, os.path.join(os.path.dirname(sconf), "server-tcp.conf")]
+    changed = []
+    for path in candidates:
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        has = any(l.strip().startswith("client-config-dir ") and not l.strip().startswith("#")
+                  for l in text.splitlines())
+        if has:
+            continue
+        new_text = text.rstrip("\n") + "\n\n# 由面板启用：按客户端下发分类/场景路由\nclient-config-dir %s\n" % cdir
+        tmp = "%s.ccd.%d.tmp" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(new_text)
+        os.chmod(tmp, os.stat(path).st_mode & 0o777)
+        os.replace(tmp, path)
+        changed.append(path)
+    return changed
+
+
+def _restart_for_ccd(cfg, changed_files):
+    sconf = cfg.get("server_conf", "/etc/openvpn/server/server.conf")
+    units = []
+    for p in changed_files:
+        if p == sconf:
+            units.append("openvpn-server@server")
+        else:
+            base = os.path.splitext(os.path.basename(p))[0]
+            units.append("openvpn-server@" + base)
+    for u in units:
+        chk = subprocess.run(["systemctl", "is-active", u],
+                             capture_output=True, text=True, timeout=10)
+        was_active = (chk.stdout.strip() == "active")
+        if u == "openvpn-server@server" or was_active:
+            subprocess.run(["systemctl", "restart", u],
+                           capture_output=True, text=True, timeout=60)
+
+
 def apply_split_routes(cfg):
     """把分流规则下发到服务端并重启（路由走 push，客户端不用重下配置）"""
     ok, out = _run_ce(cfg, ["apply-routes"], timeout=180)
     if not ok:
         return False, "规则已保存，但下发到服务端失败: " + out[-300:]
+    changed = ensure_client_config_dir(cfg)
+    if changed:
+        _restart_for_ccd(cfg, changed)
     return True, "规则已生效（服务端已重启一次，在线设备正在重连；客户端不用重新下载配置）"
 
 
@@ -1416,14 +1543,19 @@ def make_backup(cfg):
 
 
 def make_clients_bundle(cfg):
-    """把所有 .ovpn 打成一个 tar.gz，方便一次下载"""
+    """把所有 .ovpn 打成一个 tar.gz，方便一次下载（同样应用「不分流」开关）"""
     buf = io.BytesIO()
     d = cfg["clients_dir"]
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         if os.path.isdir(d):
             for name in sorted(os.listdir(d)):
-                if name.endswith(".ovpn"):
-                    tar.add(os.path.join(d, name), arcname=name)
+                if name.endswith(".ovpn") and CLIENT_NAME_RE.match(name[:-5]):
+                    data = read_client_profile(cfg, name[:-5])
+                    ti = tarfile.TarInfo(name)
+                    ti.size = len(data)
+                    ti.mode = 0o600
+                    ti.mtime = int(time.time())
+                    tar.addfile(ti, io.BytesIO(data))
     return buf.getvalue()
 
 
@@ -1630,10 +1762,25 @@ def card_clients(cfg, clients):
                 # 真要用（比如设备存不了密码）走命令行：openvpn-ce.sh nopass <名>
                 np_form = ""
 
+            if c["name"] in no_split_names(cfg):
+                ns_state = '<span class="tag on">不分流（全走 VPN）</span>'
+                ns_btn = '<button name="op" value="off">关闭不分流（恢复跟随分流）</button>'
+            else:
+                ns_state = '<span class="tag">跟随分流</span>'
+                ns_btn = '<button name="op" value="on">开启不分流（全部走 VPN）</button>'
+            ns_block = (
+                '<div style="margin-top:8px;padding:8px 10px;border:1px solid #e3e6ea;border-radius:6px">'
+                '<div>路由分流：%s</div>'
+                '<form method=post action="/clients/no-split" class="row" style="margin-top:6px">'
+                '<input type=hidden name=name value="%s">%s</form>'
+                '<div class="hint" style="margin-top:4px">开关改动后，需在该设备重新下载 .ovpn '
+                '导入并断开重连才生效；不影响其他账户。</div></div>'
+            ) % (ns_state, name, ns_btn)
             detail = (
                 '<details style="margin-top:8px;text-align:left">'
                 '<summary style="cursor:pointer;font-size:12px;color:#6b7280">'
-                '认证 / 密码 / 续期</summary>'
+                '分流 / 认证 / 密码 / 续期</summary>'
+                '%s'
                 '%s'
                 '<form method=post action="/clients/passwd" class="row" '
                 'style="margin-top:8px">'
@@ -1650,7 +1797,7 @@ def card_clients(cfg, clients):
                 'style="width:88px" title="新的有效期（天）">'
                 '<button>续期</button>'
                 '<span class="hint" style="margin:0">重新签发，旧配置失效</span>'
-                '</form></details>' % (np_form, name, name))
+                '</form></details>' % (ns_block, np_form, name, name))
 
             confirm = html.escape("吊销 %s 后该配置立即失效，确定？" % c["name"],
                                   quote=True)
@@ -1661,8 +1808,10 @@ def card_clients(cfg, clients):
                     quote=True)
             else:
                 shown = name
+            ns_badge = (' <span class="tag on" title="所有流量走 VPN，不直连国内">不分流</span>'
+                        if c["name"] in no_split_names(cfg) else "")
             trs.append(
-                '<tr><td><b>%s</b><div class=hint style="margin:2px 0 0">%d B</div></td>'
+                '<tr><td><b>%s</b>%s<div class=hint style="margin:2px 0 0">%d B</div></td>'
                 '<td>%s</td><td>%s</td>'
                 '<td class=act style="width:300px">'
                 '<a class="btn" href="/download/%s">下载</a> '
@@ -1675,7 +1824,7 @@ def card_clients(cfg, clients):
                 'onsubmit="return confirm(&quot;%s&quot;)">'
                 '<input type=hidden name=name value="%s">'
                 '<button class="danger">吊销</button></form>%s</td></tr>'
-                % (shown, c["size"], exp, pw, q, q, name, confirm, name, detail))
+                % (shown, ns_badge, c["size"], exp, pw, q, q, name, confirm, name, detail))
 
         table = ("<table><tr><th>客户端</th><th>到期</th><th>认证</th><th></th></tr>"
                  "%s</table>" % "".join(trs))
@@ -3697,8 +3846,7 @@ class Handler(BaseHTTPRequestHandler):
             if not os.path.isfile(fp):
                 self.send_html(page("错误", '<div class="msg err">配置不存在</div>'), 404)
                 return
-            with open(fp, "rb") as f:
-                data = f.read()
+            data = read_client_profile(cfg, name)
             audit(cfg, self.client_ip(), "download-token", name)
             self.send_bytes(data, "application/x-openvpn-profile", "%s.ovpn" % name)
             return
@@ -3815,8 +3963,7 @@ class Handler(BaseHTTPRequestHandler):
             if not os.path.isfile(fp):
                 self.send_html(page("错误", '<div class="msg err">配置不存在</div>'), 404)
                 return
-            with open(fp, "rb") as f:
-                data = f.read()
+            data = read_client_profile(cfg, name)
             audit(cfg, self.client_ip(), "download", name)
             self.send_bytes(data, "application/x-openvpn-profile", "%s.ovpn" % name)
             return
@@ -4261,8 +4408,45 @@ class Handler(BaseHTTPRequestHandler):
             if fresh:
                 resolve_cats(cfg, data, fresh)
             save_cats(cfg, data)
+            need_restart = not ccd_ready(cfg)
             sync_ccd(cfg, [cn])
+            if need_restart:
+                aok, aout = apply_split_routes(cfg)
+                if not aok:
+                    self.go("err", msg + "，但启用 client-config-dir 失败: " + aout[-120:])
+                    return
+                self.go("msg", msg + "；已自动补上 client-config-dir 并重启一次服务端"
+                                    "（在线设备会自动重连），该客户端重连后生效")
+                return
             self.go("msg", msg + "，该客户端重连后生效")
+            return
+
+        if path == "/clients/no-split":
+            name = form.get("name", "").strip()
+            op = form.get("op", "").strip()
+            if not CLIENT_NAME_RE.match(name) or not os.path.isfile(
+                    os.path.join(cfg["clients_dir"], name + ".ovpn")):
+                self.go("err", "客户端不存在: " + name)
+                return
+            names = list(cfg.get("no_split_clients") or [])
+            if op == "on":
+                if name not in names:
+                    names.append(name)
+                cfg["no_split_clients"] = names
+                save_config(cfg)
+                read_client_profile(cfg, name)
+                audit(cfg, ip, "client-no-split", "%s -> on" % name)
+                self.go("msg", "「%s」已开启不分流：所有流量都走 VPN，其他账户不受影响。"
+                               "请在该设备重新下载 .ovpn 导入，并断开重连一次后生效。" % name)
+            elif op == "off":
+                cfg["no_split_clients"] = [n for n in names if n != name]
+                save_config(cfg)
+                read_client_profile(cfg, name)
+                audit(cfg, ip, "client-no-split", "%s -> off" % name)
+                self.go("msg", "「%s」已恢复跟随全局分流。请在该设备重新下载 .ovpn 导入，"
+                               "并断开重连一次后生效。" % name)
+            else:
+                self.go("err", "未知操作: " + op)
             return
 
         if path == "/limits/default":

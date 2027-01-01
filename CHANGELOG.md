@@ -9,6 +9,33 @@
 
 ## 2027-01-01
 
+### 新增：单个账户可开关「不分流（全走 VPN）」，修复 ccd 首次不自动生效
+
+需求：只想让某一个连接账户全部走 VPN（不使用国内直连分流），其他账户照常分流。
+
+为什么不能只靠服务端 push/ccd：全局 `china-direct` 会给所有客户端推几千条
+`route <国内> net_gateway` 直连路由，OpenVPN 服务端无法只对单个客户端收回（ccd 只能加不能减，
+反向塞几千条进 ccd 又会撑爆客户端 768KB `PUSH_REPLY` 上限导致握手失败）；「3b 业务分类 →
+每客户端覆盖」也只能盖特定业务域名网段，盖不住全部国内直连段。
+
+实现：
+
+- 客户端列表每行「分流 / 认证 / 密码 / 续期」内新增「不分流（全走 VPN）」开关，名字旁显示「不分流」标签
+- 开启后在该客户端 `.ovpn` 的 `<ca>` 前注入标记块：`route-nopull` + `redirect-gateway def1 bypass-dhcp`
+  + `dhcp-option DNS 10.8.0.1`，让客户端丢掉服务端推的国内直连路由、全部走 VPN；关闭开关即精确移除恢复
+- 名单存于 `config.json` 的 `no_split_clients`；所有下载出口（普通下载、一次性链接、下载免登录、
+  打包下载 tar.gz）统一经 `read_client_profile` 渲染并自愈磁盘文件——`embed` / `add-client`
+  重写 `.ovpn` 也冲不掉开关
+- 只改该客户端本地路由，服务端无需为此重启，其他账户零影响；该设备重新下载导入并重连一次生效
+
+同时修复两个 ccd 下发漏项：
+
+- 面板文案写着「第一次保存会自动补上 `client-config-dir` 并重启」，但代码从未写入该行。新增
+  `ensure_client_config_dir()`，在 `apply_split_routes()` 下发路由后兜底复查 UDP `server.conf`
+  与 `server-tcp.conf`，缺失才补写并重启对应 openvpn 实例
+- `/cats/client`（保存单客户端分类）原先不检查 `ccd_ready`，现在缺失时会触发补齐与服务端重启
+- 历史影响：此前若只在 TCP 配置里有 `client-config-dir` 而 UDP 没有，走 UDP 的分类覆盖不会下发
+
 ### 修复：管理面板被慢连接/扫描器卡死（端口在听但全网打不开）
 
 现象：面板 `systemctl` 显示 `active`、8080 也在监听，防火墙全放行，但外网和本机
